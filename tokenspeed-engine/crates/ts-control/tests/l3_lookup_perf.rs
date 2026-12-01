@@ -173,7 +173,13 @@ result=ts.Scheduler(cfg)
                 .collect(),
             max_tokens: length,
         };
-        for scenario in ["full", "sparse-state", "partial-history", "empty"] {
+        for scenario in [
+            "full",
+            "sparse-state",
+            "partial-history",
+            "partial-sparse-state",
+            "empty",
+        ] {
             let start = Instant::now();
             let plan = context.plan(&prompt, "v1", "profile", &[]).unwrap();
             let plan_us = start.elapsed().as_micros();
@@ -204,6 +210,17 @@ result=ts.Scheduler(cfg)
                     HashSet::new()
                 } else if scenario == "partial-history" {
                     partial.objects.iter().map(|o| o.key.clone()).collect()
+                } else if scenario == "partial-sparse-state" {
+                    persisted
+                        .objects
+                        .iter()
+                        .filter(|o| match o.group_id {
+                            0 => o.slot < (length / 2).max(checkpoint) / 128,
+                            1 => o.key.contains(hash),
+                            _ => true,
+                        })
+                        .map(|o| o.key.clone())
+                        .collect()
                 } else {
                     persisted
                         .objects

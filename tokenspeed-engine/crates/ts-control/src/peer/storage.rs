@@ -343,31 +343,48 @@ pub fn query_inventory<B: Backend>(
         backend,
         rows: Mutex::new(HashMap::new()),
     };
-    let recovery = plan.recovery.take();
-    let bound = plan.max_tokens;
-    let first = query_one_inventory(&backend, plan, reused, limits, deadline, &HashMap::new())?;
-    if first.as_ref().is_some_and(|hit| hit.num_tokens() >= bound)
-        || std::time::Instant::now() >= deadline
-    {
-        return Ok(first);
+    let mut best: Option<Hit> = None;
+    loop {
+        let recovery = plan.recovery.take();
+        let first_query_keys = if recovery.is_some() { 128 } else { 1024 };
+        let bound = plan.max_tokens;
+        let known = backend
+            .rows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let next = query_one_inventory(
+            &backend,
+            plan,
+            reused,
+            limits,
+            first_query_keys,
+            deadline,
+            &known,
+        )?;
+        if let Some(next) = next {
+            if best
+                .as_ref()
+                .is_none_or(|hit| hit.num_tokens() < next.num_tokens())
+            {
+                best = Some(next);
+            }
+        }
+        if best.as_ref().is_some_and(|hit| hit.num_tokens() >= bound)
+            || std::time::Instant::now() >= deadline
+        {
+            return Ok(best);
+        }
+        let Some(recover) = recovery else {
+            return Ok(best);
+        };
+        let known = backend
+            .rows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        plan = recover(&known)?;
     }
-    let Some(recover) = recovery else {
-        return Ok(first);
-    };
-    let known = backend
-        .rows
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let next = query_one_inventory(&backend, recover(&known)?, reused, limits, deadline, &known)?;
-    Ok(match (first, next) {
-        (Some(first), Some(next)) => Some(if first.num_tokens() >= next.num_tokens() {
-            first
-        } else {
-            next
-        }),
-        (first, next) => first.or(next),
-    })
 }
 
 fn query_one_inventory<B: Backend>(
@@ -375,6 +392,7 @@ fn query_one_inventory<B: Backend>(
     plan: LookupPlan,
     reused: &[ts_scheduler::PeerPageSlotView],
     limits: Limits,
+    first_query_keys: usize,
     deadline: std::time::Instant,
     known: &HashMap<String, Vec<Replica>>,
 ) -> Result<Option<Hit>, Error> {
@@ -497,11 +515,15 @@ fn query_one_inventory<B: Backend>(
             .filter_map(|key| (!checked.contains(*key)).then(|| inventory[*key].position))
             .collect();
         positions.sort_unstable();
-        positions.truncate(if checked.len() < limits.max_query_keys.min(1024) {
-            limits.max_query_keys.min(1024)
-        } else {
-            limits.max_query_keys
-        });
+        positions.truncate(
+            if checked.len() < limits.max_query_keys.min(first_query_keys) {
+                limits.max_query_keys.min(first_query_keys)
+            } else if checked.len() < limits.max_query_keys.min(1024) {
+                limits.max_query_keys.min(1024)
+            } else {
+                limits.max_query_keys
+            },
+        );
         let mut batch: Vec<_> = positions.into_iter().map(|i| keys[i].clone()).collect();
         // Once the history is confirmed, batch lower checkpoints so sparse
         // State does not cost one RPC per boundary. A cold complete prefix
@@ -674,7 +696,13 @@ impl LookupContext {
             }
             let mut prompt = prompt.clone();
             prompt.max_tokens = prompt.max_tokens.min(bound);
-            context.inventory(&prompt, &weight_version, &prefix, &reused)
+            if bound < boundary {
+                // Full history narrowed the range. Try that exact checkpoint
+                // before enumerating sparse State positions within it.
+                context.plan(&prompt, &weight_version, &prefix, &reused)
+            } else {
+                context.inventory(&prompt, &weight_version, &prefix, &reused)
+            }
         }));
         Ok(plan)
     }

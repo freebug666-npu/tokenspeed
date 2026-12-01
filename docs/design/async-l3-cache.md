@@ -1048,3 +1048,10 @@ later blocking preparations. Preparations retain FIFO order and the existing
 credits/physical arena checks. A bounded control burst gives queued preparations
 progress even under repeated lifecycle messages. Metadata query concurrency is
 independent. Source preparation/control queue timing is reported separately.
+
+When a confirmed Full-history gap reduces the possible prefix, probe the exact
+new boundary before generating its sparse State inventory. If its State is
+absent, the same lazy recovery enters the sparse inventory; every reduction
+retains the attempt's positive and negative rows and its original deadline.
+Small initial metadata batches limit work on short retained prefixes, then grow
+to the existing large batch limit for long continuous hits.
