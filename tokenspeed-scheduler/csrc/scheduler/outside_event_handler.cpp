@@ -469,7 +469,24 @@ void Scheduler::handleEvent(const cache::WriteBackDone& event) {
         std::vector<CacheKey> keys;
         keys.reserve(published.size());
         for (const auto& entry : published) keys.push_back(entry.key);
-        if (storage_transfers_) storage_transfers_->QueueBackups(keys);
+        if (storage_transfers_) {
+            if (checkpoints_.production.aligned_storage) {
+                std::vector<CacheKey> storage_keys;
+                storage_keys.reserve(keys.size());
+                for (const auto& key : keys) {
+                    if (coordinator_.GroupIsState(key.group_id)) {
+                        const auto tokens = coordinator_.Checkpoints().TokenCount(key.content_hash);
+                        // Exact endpoints remain in Device/Host. Persistent queries
+                        // currently discover whole-page State identities only.
+                        if (!tokens || *tokens % coordinator_.PrefixGranularity() != 0) continue;
+                    }
+                    storage_keys.push_back(key);
+                }
+                storage_transfers_->QueueBackups(storage_keys);
+            } else {
+                storage_transfers_->QueueBackups(keys);
+            }
+        }
         // What the write-back brought to Host is dirty there until cleaned.
         if (disk_transfers_) disk_transfers_->QueueCleaning(keys);
     }

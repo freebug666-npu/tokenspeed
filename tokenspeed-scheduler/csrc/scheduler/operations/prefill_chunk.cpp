@@ -35,9 +35,12 @@ CheckpointMaterializationPlan PlanCheckpointMaterialization(std::int32_t checkpo
                                                             std::span<const CacheGroupConfig> groups) {
     _assert(checkpoint >= 0 && first_pos >= 0 && tokens >= 0 && prefix_granularity > 0,
             "checkpoint planning requires nonnegative positions and a positive grain");
+    _assert(!production.aligned_storage || checkpoint % prefix_granularity == 0,
+            "persistent checkpoint targets must use complete prefix pages");
     _assert(checkpoint == 0 || production.in_forward, "an interior target requires a validated producer");
     const std::int64_t end = std::int64_t{first_pos} + tokens;
-    if (checkpoint > first_pos && end != checkpoint && checkpoint - end < max_chunk_tokens) {
+    if (!production.aligned_storage && checkpoint > first_pos && end != checkpoint &&
+        checkpoint - end < max_chunk_tokens) {
         if (end < checkpoint) {
             if (!(junction >= end && junction < checkpoint)) {
                 const std::int64_t page_end = end / prefix_granularity * prefix_granularity;
@@ -48,14 +51,15 @@ CheckpointMaterializationPlan PlanCheckpointMaterialization(std::int32_t checkpo
         }
     }
     const bool interior = checkpoint > first_pos && checkpoint < std::int64_t{first_pos} + tokens &&
-                          (checkpoint - first_pos) % prefix_granularity == 0;
+                          (production.aligned_storage || (checkpoint - first_pos) % prefix_granularity == 0);
     CheckpointMaterializationPlan result{checkpoint,
                                          first_pos,
                                          tokens,
                                          interior ? checkpoint - first_pos : 0,
                                          interior ? CheckpointMaterializationPlan::Producer::kInterior
                                                   : CheckpointMaterializationPlan::Producer::kNatural,
-                                         std::vector<CheckpointMaterializationPlan::GroupOutput>(groups.size())};
+                                         std::vector<CheckpointMaterializationPlan::GroupOutput>(groups.size()),
+                                         production.aligned_storage};
     if (checkpoint > first_pos && checkpoint <= std::int64_t{first_pos} + tokens) {
         for (std::size_t i = 0; i < groups.size(); ++i) {
             const auto& group = groups[i];
@@ -70,6 +74,29 @@ CheckpointMaterializationPlan PlanCheckpointMaterialization(std::int32_t checkpo
         }
     }
     return result;
+}
+
+// Persistent prefix queries use whole-page identities. Keep L1/L2's exact
+// endpoint and preserve all model replay/window rules; short prompts need a
+// usable storage checkpoint too. This only selects a target, not another forward.
+std::int32_t StorageStateCheckpointTokens(const CacheCoordinator& coordinator, std::int32_t prompt_tokens,
+                                          std::int32_t prefix_replay_tokens) {
+    _assert(prompt_tokens >= 0 && prefix_replay_tokens >= 0, "storage checkpoint inputs must be nonnegative");
+    if (coordinator.CheckpointGranularity() > 1) {
+        return PrefillStateCheckpointTokens(coordinator, prompt_tokens, 1, prefix_replay_tokens);
+    }
+    // Restricted State encodings still resume only at their native segments.
+    const auto grain = coordinator.CheckpointGranularity();
+    if (grain > 1) return prompt_tokens > 0 ? (prompt_tokens - 1) / grain * grain : 0;
+    const auto tail = std::max({1, coordinator.ReplayWindowTokens(), prefix_replay_tokens});
+    if (prompt_tokens <= tail) return 0;
+    for (std::int32_t group = 0; group < coordinator.NumGroups(); ++group) {
+        if (coordinator.GroupIsState(group)) {
+            const auto page = coordinator.PrefixGranularity();
+            return (prompt_tokens - tail) / page * page;
+        }
+    }
+    return 0;
 }
 
 std::int32_t PrefillStateCheckpointTokens(const CacheCoordinator& coordinator, std::int32_t prompt_tokens,

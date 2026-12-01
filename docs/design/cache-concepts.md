@@ -681,6 +681,19 @@ actual computed frontier; an unfinished tail is never relabeled as an earlier
 aligned H. Unrestricted State groups preserve the natural-checkpoint policy
 below.
 
+For unrestricted State groups, `--enable-l3-aligned-state-checkpoints` on a
+Prefill server retains the exact natural endpoints in L1/L2 and additionally
+produces a whole-page State checkpoint for persistent storage. The boundary
+respects the model replay window and prefix-replay tail. Existing junction
+forwards can publish an aligned checkpoint before their junction as well.
+The scheduler allocates a separate output page without shortening a forward;
+if optional space is unavailable it skips that export. L3 receives only aligned
+State checkpoints in this mode. KV and history dependency identities are
+unchanged. This requires L3, prefix caching, and an attention provider that
+supports in-forward checkpoints. It is separate from the legacy endpoint
+filtering policy described below; enabling it alone does not discard exact
+L1/L2 tails or change checkpoint retention.
+
 A **natural checkpoint** is a state block that exists because a forward ended
 there -- the prompt end (the block rotated out of slot 1 as the first decode
 runs), the finish (slot 1 in place), the chunk the junction cut ended, or the

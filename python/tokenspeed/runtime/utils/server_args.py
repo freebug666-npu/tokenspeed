@@ -551,6 +551,8 @@ class ServerArgs:
     # checkpoint whose end lies inside a page publishes no state and no KV tail
     # there either (docs/design/scheduler.md section 1.2).
     enable_state_checkpoint_in_forward: bool = False
+    # Preserve natural L1/L2 endpoints and additionally export an aligned L3 point.
+    enable_l3_aligned_state_checkpoints: bool = False
     # Hybrid models: a State checkpoint a later request's checkpoint extends
     # ranks, under cache pressure, as if last used this many new requests ago. None
     # is the scheduler's default, 16 times the per-rank batch size.
@@ -1930,6 +1932,7 @@ class ServerArgs:
         """Derive checkpoint rules without depending on startup phase ordering."""
         return CheckpointConfig.resolve(
             in_forward=self.enable_state_checkpoint_in_forward,
+            aligned_storage=self.enable_l3_aligned_state_checkpoints,
             role=self.disaggregation_mode,
             eviction_policy=self.prefix_cache_evict_policy,
         )
@@ -1938,10 +1941,9 @@ class ServerArgs:
     def writes_state_checkpoints_in_forward(self) -> bool:
         """Whether this engine's prefill forwards write in-forward State checkpoints.
 
-        This is the flag, except on a decode server, whose prompts arrive by
-        transfer. Its scheduler then also skips the dead prompt-end and finish
-        checkpoints and demotes superseded in-forward checkpoints; a decode
-        server publishes the former as ever.
+        The legacy flag also filters dead endpoints and demotes superseded
+        checkpoints. The L3 alignment flag produces an additional checkpoint
+        while retaining exact L1/L2 endpoints. Decode does not produce either.
         """
         return self.checkpoint_config.production.in_forward
 
@@ -3021,6 +3023,15 @@ class ServerArgs:
         DiskTierTuning.from_json(self.disk_tier_config)
 
     def validate_cache_options(self):
+        if self.enable_l3_aligned_state_checkpoints:
+            if self.kvstore_storage_backend is None or not self.enable_prefix_caching:
+                raise ValueError(
+                    "--enable-l3-aligned-state-checkpoints requires L3 and prefix caching"
+                )
+            if self.disaggregation_mode == "decode":
+                raise ValueError(
+                    "--enable-l3-aligned-state-checkpoints requires a role that computes prefill"
+                )
         self.validate_peer_prefix_options()
         self.validate_disk_tier_options()
         if (
@@ -4097,6 +4108,15 @@ class ServerArgs:
             "--max-consecutive-prefill-rounds prefill rounds in a row have held "
             "a decode back, the next round decodes. Aggregated serving only. "
             "0 (the default) always owes them.",
+        )
+        parser.add_argument(
+            "--enable-l3-aligned-state-checkpoints",
+            action="store_true",
+            default=ServerArgs.enable_l3_aligned_state_checkpoints,
+            help="Hybrid models with L3: export one true page-aligned State/conv checkpoint "
+            "before the prompt replay tail, including short prompts and existing junction cuts. "
+            "Keep exact Device/Host endpoints and original forward chunks. Requires a capable "
+            "in-forward producer; allocation pressure skips the extra snapshot.",
         )
         parser.add_argument(
             "--enable-state-checkpoint-in-forward",

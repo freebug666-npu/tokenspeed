@@ -40,6 +40,7 @@
 #include <variant>
 #include <vector>
 
+#include "cache/prefix/prefix_hasher.h"
 #include "integration_test_helper.h"
 
 namespace tokenspeed::test {
@@ -2090,6 +2091,62 @@ protected:
         return ops;
     }
 };
+
+class AlignedStorageCheckpointSuite : public DropShortPromptEndsL3Suite {
+protected:
+    SchedulerConfig MakeConfig() override {
+        auto cfg = DropShortPromptEndsL3Suite::MakeConfig();
+        cfg.state_checkpoint_align_for_storage = true;
+        return cfg;
+    }
+};
+
+TEST_F(AlignedStorageCheckpointSuite, PersistsAlignedStateAndKeepsTheExactTailLocally) {
+    ResetWith(false);
+    const auto tokens = MakeTokens(22);
+    Submit(RequestWithTokens("seed", tokens));
+    SendBootstrapped("seed");
+    ContentHash aligned;
+    for (int i = 0; i < 20; i += kP) {
+        aligned = HashPrefixPage(std::span{tokens}.subspan(i, kP), aligned);
+    }
+    const auto tail = HashPrefixPage(std::span{tokens}.subspan(20), aligned);
+    std::set<std::string> states;
+    bool handed_off = false;
+    for (int round = 0; round < 32; ++round) {
+        Tick(100000 * (round + 1), /*allow_forward=*/true, /*allow_storage=*/true);
+        const auto plan = PlanOnce();
+        AckWriteBacks(plan);
+        for (const auto& operation : StorageOps(plan)) {
+            if (const auto* query = std::get_if<StorageQueryOperation>(&operation)) {
+                StorageDone(query->op_id, std::vector<std::uint8_t>(query->keys.size(), 0));
+            } else if (const auto* put = std::get_if<StoragePutOperation>(&operation)) {
+                for (const auto& key : put->keys) {
+                    if (key.group_id != 0) states.insert(key.content_hash.ToString());
+                }
+                StorageDone(put->op_id, std::vector<std::uint8_t>(put->keys.size(), 1));
+            } else {
+                FAIL() << "a cold storage query must not issue reads";
+            }
+        }
+        if (const auto* batch = FindForwardBatch(plan); batch != nullptr && !batch->request_ids.empty()) {
+            const auto end = batch->extend_prefix_lens.at(0) + batch->input_lengths.at(0);
+            SendForwardDone("seed", end == 22 ? std::vector<std::int32_t>{900} : std::vector<std::int32_t>{});
+        }
+        if (plan.remote_decode) {
+            SendPdSucceeded("seed");
+            handed_off = true;
+        }
+    }
+    ASSERT_TRUE(handed_off);
+    EXPECT_EQ(scheduler_->TailEntries(), 1u);
+    EXPECT_TRUE(states.contains(aligned.ToString()));
+    EXPECT_FALSE(states.contains(tail.ToString()));
+    // Probe local reuse without waiting for an asynchronous storage query
+    // that could seek a still longer checkpoint.
+    Tick(4000000, /*allow_forward=*/true, /*allow_storage=*/false);
+    EXPECT_EQ(Probe("continued", Extend(tokens, 300, 3)).prefix_tokens, 22);
+}
 
 TEST_F(DropShortPromptEndsL3Suite, ADroppedShortPromptEndSupersedesNoInput) {
     device_pages_ = 13;

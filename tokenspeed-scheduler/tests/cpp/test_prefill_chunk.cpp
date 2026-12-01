@@ -279,4 +279,41 @@ TEST(MinPrefillChunkTokensTest, ReservesReplayPlusAWindowOrPage) {
 }
 
 }  // namespace
+TEST(StorageStateCheckpointTest, CoversShortPromptsAndPreservesReplayBounds) {
+    auto specs = FullOnlySpecs();
+    specs.push_back(
+        CacheGroupSpec{.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0});
+    BlockPool pool(64, {1, 1});
+    const CacheCoordinator hybrid = MakeCoordinator(specs, 4, pool, false, nullptr, nullptr, nullptr, false, false, 0);
+    EXPECT_EQ(StorageStateCheckpointTokens(hybrid, 8, 0), 4);
+    EXPECT_EQ(StorageStateCheckpointTokens(hybrid, 7, 0), 4);
+    EXPECT_EQ(StorageStateCheckpointTokens(hybrid, 24, 0), 20);
+    EXPECT_EQ(StorageStateCheckpointTokens(hybrid, 26, 7), 16);
+    EXPECT_EQ(StorageStateCheckpointTokens(hybrid, 4, 8), 0);
+}
+
+TEST(StorageCheckpointMaterialization, KeepsEveryResumeOffsetAndForwardEnd) {
+    const std::vector<CacheGroupConfig> groups{
+        {.block_granularity = 128, .attn_kind = AttnKind::kFull},
+        {.block_granularity = 0, .attn_kind = AttnKind::kState},
+    };
+    for (int first = 0; first < 128; ++first) {
+        const int tokens = 257;
+        const int target = (first + tokens - 1) / 128 * 128;
+        const auto plan = PlanCheckpointMaterialization(target, first, tokens, 0, 16384, 128, {true, true}, groups);
+        EXPECT_EQ(plan.chunk_tokens, tokens);
+        EXPECT_EQ(plan.checkpoint_offset, target - first);
+        EXPECT_TRUE(plan.NeedsExtraOutput());
+        EXPECT_EQ(plan.groups[1].extra_blocks, 1);
+        const auto skipped = plan.WithoutExtraOutput();
+        EXPECT_EQ(skipped.chunk_tokens, tokens);
+        EXPECT_FALSE(skipped.NeedsExtraOutput());
+        EXPECT_EQ(skipped.target_tokens, 0);
+        EXPECT_EQ(skipped.groups[1].extra_blocks, 0);
+    }
+    const auto before = PlanCheckpointMaterialization(10240, 0, 10000, 0, 16384, 128, {true, true}, groups);
+    EXPECT_EQ(before.chunk_tokens, 10000);
+    EXPECT_FALSE(before.NeedsExtraOutput());
+}
+
 }  // namespace tokenspeed::test

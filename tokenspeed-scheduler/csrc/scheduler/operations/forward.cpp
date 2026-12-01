@@ -119,9 +119,19 @@ void fillBlockTables(Operation& operation, Request& request, const CacheCoordina
 // (SchedulerConfig::state_checkpoint_in_forward); 0 means none. The D role
 // computes no prompt, and without prefix caching nothing could reuse it.
 std::int32_t inForwardStateCheckpoint(const CheckpointProductionConfig& production, const SchedulerConfig& config,
-                                      const CacheCoordinator& coordinator, std::int32_t prompt_tokens) {
+                                      const CacheCoordinator& coordinator, std::int32_t prompt_tokens,
+                                      std::optional<std::int32_t> publication_frontier) {
     if (!production.in_forward) {
         return 0;
+    }
+    if (production.aligned_storage) {
+        const auto checkpoint = StorageStateCheckpointTokens(coordinator, prompt_tokens, config.prefix_replay_tokens);
+        // Existing junction cuts are save opportunities too. Prefer the final
+        // target when this round already reaches it; otherwise save before
+        // this junction, without adding a model forward or per-page snapshots.
+        return publication_frontier && checkpoint > *publication_frontier
+                   ? StorageStateCheckpointTokens(coordinator, *publication_frontier, config.prefix_replay_tokens)
+                   : checkpoint;
     }
     return PrefillStateCheckpointTokens(coordinator, prompt_tokens, config.max_scheduled_tokens,
                                         config.prefix_replay_tokens);
@@ -590,7 +600,11 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
     // The in-forward State checkpoint, when this chunk spans its boundary.
     const std::int32_t state_checkpoint =
         source == fsm::PrefillSource::kLocal
-            ? inForwardStateCheckpoint(checkpoints_.production, config_, coordinator_, request->PrefillSize())
+            ? inForwardStateCheckpoint(
+                  checkpoints_.production, config_, coordinator_, request->PrefillSize(),
+                  junction_tokens > hit_tokens && std::int64_t{hit_tokens} + tokens_this_round == junction_tokens
+                      ? std::optional{junction_tokens}
+                      : std::nullopt)
             : 0;
     auto checkpoint_plan = PlanCheckpointMaterialization(
         state_checkpoint, hit_tokens, tokens_this_round, junction_tokens, config_.max_scheduled_tokens,
@@ -685,7 +699,7 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
         admission = coordinator_.Admit(PrefixProbe{match.probe}, chunk_demands(checkpoint_plan), RequestProgress{},
                                        /*copy_in_blocks=*/{}, copy_in_point, /*request_access_epoch=*/std::nullopt,
                                        request->SessionId(), request->CacheGroupId());
-        if (!admission && must_complete) {
+        if (!admission && must_complete && !checkpoints_.production.aligned_storage) {
             // Ending at the checkpoint would leave a carried prompt
             // incomplete: it waits, as for any block that does not fit.
             feedback.admission_failed = true;
@@ -816,8 +830,8 @@ std::optional<fsm::SchedulePrefillEvent> Scheduler::schedulePrefill(
     // As for a first chunk: a chunk that cannot finish gives way to the
     // whole prompts carried behind it.
     fsm::CacheProgress& cache_progress = request->CacheProgressRef();
-    const std::int32_t state_checkpoint =
-        inForwardStateCheckpoint(checkpoints_.production, config_, coordinator_, request->PrefillSize());
+    const std::int32_t planned_state_checkpoint =
+        inForwardStateCheckpoint(checkpoints_.production, config_, coordinator_, request->PrefillSize(), std::nullopt);
     // The chunk a budget gives: cut at the KV limit, a junction, and toward
     // an in-forward State checkpoint. 0 when no chunk fits.
     const auto chunk = [&](std::int32_t budget) {
@@ -825,12 +839,12 @@ std::optional<fsm::SchedulePrefillEvent> Scheduler::schedulePrefill(
             std::min<std::int64_t>(budget, std::max<std::int64_t>(0, kv_token_limit - first_pos)));
         const std::int32_t tokens = PrefillChunkTokens(coordinator_, first_pos, /*resumes_hit=*/false, unscheduled,
                                                        budget, cache_progress.junction_tokens);
-        return tokens == 0
-                   ? 0
-                   : PlanCheckpointMaterialization(state_checkpoint, first_pos, tokens, cache_progress.junction_tokens,
-                                                   config_.max_scheduled_tokens, coordinator_.PrefixGranularity(),
-                                                   checkpoints_.production, config_.cache_groups)
-                         .chunk_tokens;
+        return tokens == 0 ? 0
+                           : PlanCheckpointMaterialization(planned_state_checkpoint, first_pos, tokens,
+                                                           cache_progress.junction_tokens, config_.max_scheduled_tokens,
+                                                           coordinator_.PrefixGranularity(), checkpoints_.production,
+                                                           config_.cache_groups)
+                                 .chunk_tokens;
     };
     const std::int32_t yielding =
         YieldingChunkBudget(coordinator_, first_pos, /*resumes_hit=*/false, unscheduled, remaining, yield_tokens);
@@ -843,6 +857,12 @@ std::optional<fsm::SchedulePrefillEvent> Scheduler::schedulePrefill(
     if (yielding < remaining) {
         feedback.chunk_gave_way = prefill_tokens < chunk(remaining);
     }
+    const std::int32_t state_checkpoint =
+        inForwardStateCheckpoint(checkpoints_.production, config_, coordinator_, request->PrefillSize(),
+                                 cache_progress.junction_tokens > first_pos &&
+                                         std::int64_t{first_pos} + prefill_tokens == cache_progress.junction_tokens
+                                     ? std::optional{cache_progress.junction_tokens}
+                                     : std::nullopt);
     auto checkpoint_plan = PlanCheckpointMaterialization(
         state_checkpoint, first_pos, prefill_tokens, cache_progress.junction_tokens, config_.max_scheduled_tokens,
         coordinator_.PrefixGranularity(), checkpoints_.production, config_.cache_groups);
@@ -1050,8 +1070,8 @@ std::optional<fsm::ScheduleDecodeEvent> Scheduler::scheduleDecode(ExecutionPlan&
     }
 
     if (first_decode && cache_progress.retained_input_checkpoint.empty()) {
-        const std::int32_t checkpoint =
-            inForwardStateCheckpoint(checkpoints_.production, config_, coordinator_, request->PrefillSize());
+        const std::int32_t checkpoint = inForwardStateCheckpoint(checkpoints_.production, config_, coordinator_,
+                                                                 request->PrefillSize(), std::nullopt);
         if (checkpoint > 0) {
             cache_progress.retained_input_checkpoint =
                 coordinator_.RetainInputCheckpoint(cache_progress.prefix_hashes, checkpoint);
@@ -1989,7 +2009,7 @@ std::optional<std::int32_t> Scheduler::wholePromptTokens(Request& request, Reque
     // A chunk spanning the in-forward checkpoint from inside a page ends at
     // it (PlanCheckpointMaterialization).
     const std::int32_t checkpoint =
-        inForwardStateCheckpoint(checkpoints_.production, config_, coordinator_, request.PrefillSize());
+        inForwardStateCheckpoint(checkpoints_.production, config_, coordinator_, request.PrefillSize(), std::nullopt);
     if (checkpoint > hit_tokens && (checkpoint - hit_tokens) % coordinator_.PrefixGranularity() != 0) {
         return std::nullopt;
     }

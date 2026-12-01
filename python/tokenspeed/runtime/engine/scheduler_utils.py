@@ -151,6 +151,7 @@ def make_config(
     enable_short_prefill_first: bool = False,
     prefix_replay_tokens: int = 0,
     state_checkpoint_in_forward: bool = False,
+    state_checkpoint_align_for_storage: bool = False,
     demote_superseded_state_checkpoints: bool = False,
     drop_short_prompt_end_checkpoints: bool = False,
     max_kv_page_num: int = 0,
@@ -349,6 +350,8 @@ def make_config(
     # Explicit opt-ins still raise if the installed binding cannot support them.
     if state_checkpoint_in_forward:
         cfg.state_checkpoint_in_forward = True
+    if state_checkpoint_align_for_storage:
+        cfg.state_checkpoint_align_for_storage = True
     if demote_superseded_state_checkpoints:
         cfg.demote_superseded_state_checkpoints = True
     if drop_short_prompt_end_checkpoints:

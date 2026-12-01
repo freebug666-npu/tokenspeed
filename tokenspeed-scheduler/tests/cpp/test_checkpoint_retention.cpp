@@ -96,6 +96,18 @@ void Record(CheckpointTree& tree, const Checkpoint& point, CheckpointTree::Resid
     RecordFor(tree, point, residency, ++last_epoch);
 }
 
+TEST(CheckpointTree, TokenCountDistinguishesWholePageAndExactTailCheckpoints) {
+    CheckpointTree tree{kPage, 0};
+    const Checkpoint aligned{Sequence(8)};
+    const Checkpoint tail{Sequence(10)};
+    EXPECT_FALSE(tree.TokenCount(aligned.Hash()).has_value());
+    tree.Observe(aligned.tokens, aligned.hashes, aligned.tail, 1);
+    tree.Observe(tail.tokens, tail.hashes, tail.tail, 1);
+    EXPECT_EQ(tree.TokenCount(aligned.Hash()), 8);
+    EXPECT_EQ(tree.TokenCount(tail.Hash()), 10);
+    EXPECT_TRUE(tree.CheckpointOf(tail.Hash())->tail.has_value());
+}
+
 TEST(CheckpointTree, DistanceCountsRequestsToTheNearestLeaf) {
     CheckpointTree tree{kPage, /*leaf_distance=*/0};
     const Checkpoint a{Sequence(4)}, b{Sequence(8)}, c{Sequence(12)}, d{Sequence(16)};

@@ -86,7 +86,8 @@ class InForwardStateCheckpoints:
     Args:
         rows: Host int64 batch rows that write a checkpoint.
         offsets: Host int64 tokens of each such row's chunk before its
-            checkpoint (a positive multiple of the prefix page).
+            checkpoint (positive; its absolute prefix is page-aligned,
+            while a tail-cache resume may make this relative offset unaligned).
         device_rows: Device int64 mirror of ``rows`` for device-side indexing.
         device_offsets: Device int64 copy of ``offsets``.
         token_index: Device int64 packed-input index of the first token after

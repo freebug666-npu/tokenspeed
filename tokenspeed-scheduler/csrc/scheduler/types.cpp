@@ -61,12 +61,13 @@ void validateGroupCapacityInputs(const SchedulerConfig& config, const CacheGroup
 
 CheckpointConfig SchedulerConfig::ResolveCheckpoints() const {
     const bool produces = state_checkpoint_in_forward && role != Role::kD && !disable_prefix_cache;
+    const bool aligned_storage = produces && state_checkpoint_align_for_storage;
     return {
-        .production = {.in_forward = produces},
-        .publication = {.filter_covered_endpoints = produces,
-                        .drop_short_prompt_end = drop_short_prompt_end_checkpoints},
-        .retention = {.demote_superseded = demote_superseded_state_checkpoints && role != Role::kD &&
-                                           prefix_cache_evict_policy == "lru"},
+        .production = {.in_forward = produces, .aligned_storage = aligned_storage},
+        .publication = {.filter_covered_endpoints = produces && !aligned_storage,
+                        .drop_short_prompt_end = drop_short_prompt_end_checkpoints && !aligned_storage},
+        .retention = {.demote_superseded = demote_superseded_state_checkpoints && !aligned_storage &&
+                                           role != Role::kD && prefix_cache_evict_policy == "lru"},
     };
 }
 
@@ -128,6 +129,11 @@ void SchedulerConfig::Validate() const {
     }
     if (prefix_replay_tokens < 0) {
         throw std::invalid_argument("Scheduler: prefix_replay_tokens must be >= 0");
+    }
+    if (state_checkpoint_align_for_storage &&
+        (!enable_l3_storage || !state_checkpoint_in_forward || disable_prefix_cache || role == Role::kD)) {
+        throw std::invalid_argument(
+            "Scheduler: aligned storage checkpoints require L3, prefix caching, and a prefill producer");
     }
     if (state_checkpoint_in_forward && disable_prefix_cache && role != Role::kD) {
         throw std::invalid_argument("Scheduler: state_checkpoint_in_forward requires prefix caching");

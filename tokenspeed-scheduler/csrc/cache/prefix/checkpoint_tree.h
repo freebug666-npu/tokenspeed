@@ -193,6 +193,12 @@ public:
 
         bool operator==(const Checkpoint&) const = default;
     };
+    // Inspect publication geometry without rebuilding the entire token prefix.
+    std::optional<std::int32_t> TokenCount(const ContentHash& hash) const {
+        const auto it = nodes_.find(hash);
+        return it == nodes_.end() ? std::nullopt : std::optional{it->second.num_tokens};
+    }
+
     std::optional<Checkpoint> CheckpointOf(const ContentHash& hash) const {
         const auto it = nodes_.find(hash);
         if (it == nodes_.end()) {

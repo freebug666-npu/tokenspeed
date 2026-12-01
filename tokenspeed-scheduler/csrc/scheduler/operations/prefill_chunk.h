@@ -44,6 +44,7 @@ struct CheckpointMaterializationPlan {
     std::int32_t checkpoint_offset;
     Producer producer;
     std::vector<GroupOutput> groups;
+    bool preserve_chunking;
     bool NeedsExtraOutput() const { return checkpoint_offset > 0; }
     void ApplyOutputDemand(std::span<GroupDemand> demands) const {
         _assert(demands.size() == groups.size(), "checkpoint demands cover every cache group");
@@ -54,10 +55,21 @@ struct CheckpointMaterializationPlan {
     CheckpointMaterializationPlan WithoutExtraOutput() const {
         _assert(NeedsExtraOutput(), "only an interior checkpoint needs output fallback");
         auto result = *this;
-        result.chunk_tokens = target_tokens - first_pos;
+        if (preserve_chunking) {
+            result.target_tokens = 0;
+        } else {
+            result.chunk_tokens = target_tokens - first_pos;
+        }
         result.checkpoint_offset = 0;
         result.producer = Producer::kNatural;
-        for (auto& group : result.groups) group.extra_blocks = 0;
+        for (auto& group : result.groups) {
+            group.extra_blocks = 0;
+            if (preserve_chunking) {
+                group.history_begin = 0;
+                group.history_end = 0;
+                group.sink_end = 0;
+            }
+        }
         return result;
     }
 };
@@ -89,6 +101,8 @@ CheckpointMaterializationPlan PlanCheckpointMaterialization(std::int32_t checkpo
 // state there (SchedulerConfig::state_checkpoint_in_forward); no chunk is cut.
 // Restricted State groups instead save the last aligned segment entrance,
 // including prompts that fit one chunk budget.
+std::int32_t StorageStateCheckpointTokens(const CacheCoordinator& coordinator, std::int32_t prompt_tokens,
+                                          std::int32_t prefix_replay_tokens);
 std::int32_t PrefillStateCheckpointTokens(const CacheCoordinator& coordinator, std::int32_t prompt_tokens,
                                           std::int32_t chunk_budget, std::int32_t prefix_replay_tokens);
 
