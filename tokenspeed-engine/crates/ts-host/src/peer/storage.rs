@@ -33,6 +33,14 @@ pub(super) struct Settings {
     grain: i32,
 }
 
+fn prepare_timeout_us(knobs: &Value) -> Result<i64, String> {
+    knobs["rpc_timeout_ms"]
+        .as_u64()
+        .filter(|&ms| ms > 0 && ms <= 10_000)
+        .map(|ms| (ms * 1000) as i64)
+        .ok_or_else(|| "direct L3 RPC timeout must be 1..10000ms".into())
+}
+
 /// Optional reader quotas; providers still enforce their physical arena limits.
 fn source_limit(knobs: &Value, key: &str) -> Result<u64, String> {
     match &knobs[key] {
@@ -46,8 +54,19 @@ fn source_limit(knobs: &Value, key: &str) -> Result<u64, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::source_limit;
+    use super::{prepare_timeout_us, source_limit};
     use serde_json::json;
+
+    #[test]
+    fn preparation_uses_the_existing_rpc_budget() {
+        assert_eq!(
+            prepare_timeout_us(&json!({"rpc_timeout_ms": 2000})),
+            Ok(2_000_000)
+        );
+        for value in [json!(0), json!(-1), json!(true), json!(10001)] {
+            assert!(prepare_timeout_us(&json!({"rpc_timeout_ms": value})).is_err());
+        }
+    }
 
     #[test]
     fn optional_source_quota_preserves_explicit_limits() {
@@ -62,6 +81,10 @@ mod tests {
     }
 }
 impl Settings {
+    pub(super) fn prepare_timeout_us(&self) -> Result<i64, String> {
+        prepare_timeout_us(&self.knobs)
+    }
+
     pub(super) fn from_python(value: &Bound<'_, PyAny>) -> PyResult<Option<Self>> {
         if value.is_none() {
             return Ok(None);

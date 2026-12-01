@@ -1020,3 +1020,31 @@ The queue depth (`l3_query_queued`), active preparations (`l3_active_prepares`),
 query queue wait, discovery, connection, RPC and metadata service duration are
 reported separately through
 Peer metrics.
+
+
+A failed complete-boundary probe constrains sparse recovery by confirmed Full
+history gaps before constructing the checkpoint inventory. A missing Full page
+rules out its boundary and later checkpoints in that source layout; unqueried
+objects remain possible, hot supplied pages remain reusable, and the maximum
+bound across compatible layouts is retained. State and sliding-window misses do
+not impose a history bound. Recovery keeps the native matcher and every-owner
+validation, without a fixed prompt-length cap.
+
+The query first verifies the first unsupplied Full page in each required group,
+including every owner. A cold source layout is rejected after this small probe;
+a confirmed page leads to the ordinary large batch for the remaining prefix.
+This is not one RPC per page, and incompatible or incomplete layouts cannot
+supply one another's missing shards.
+
+L3 Pin includes SSD-to-Host preparation, so its landing budget uses the existing
+storage RPC timeout (or a longer explicit Peer answer budget), consistently on
+every reader rank. It does not reuse the shorter metadata answer timeout.
+Layout and release control waits keep their existing budgets; ordinary hot
+Peer landings are unchanged. The provider's actual lease and native retirement
+checks remain authoritative for source lifetime.
+
+The single source worker prioritizes queued Reading/Release lifecycle work over
+later blocking preparations. Preparations retain FIFO order and the existing
+credits/physical arena checks. A bounded control burst gives queued preparations
+progress even under repeated lifecycle messages. Metadata query concurrency is
+independent. Source preparation/control queue timing is reported separately.

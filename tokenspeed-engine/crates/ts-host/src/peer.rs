@@ -507,6 +507,12 @@ pub fn start(
     } else {
         None
     };
+    // All members use the same landing deadline; only member zero owns I/O.
+    let storage_prepare_timeout_us = settings
+        .storage
+        .as_ref()
+        .map(storage::Settings::prepare_timeout_us)
+        .transpose()?;
     let storage = if replica.index() == 0 {
         settings
             .storage
@@ -542,6 +548,7 @@ pub fn start(
         },
     )
     .map_err(|error| error.to_string())?;
+    peer.set_storage_prepare_timeout_us(storage_prepare_timeout_us);
     if let Some(storage) = storage {
         peer.attach_storage_source(storage);
     }

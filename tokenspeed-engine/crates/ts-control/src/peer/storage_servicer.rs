@@ -25,7 +25,7 @@
 //! after the reader's ordinary admission. No Device or Host cache page lives here.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc, Arc, Mutex,
@@ -97,6 +97,49 @@ struct Command {
     enqueued: Instant,
 }
 
+// Reading and Release must not sit behind every queued SSD preparation.
+// Keep one preparation worker/credit pool, and bound the control burst so a
+// continuing stream of lifecycle messages cannot starve new preparations.
+fn source_command(
+    incoming: &Mutex<mpsc::Receiver<Command>>,
+    pending: &mut VecDeque<Command>,
+    controls: &mut usize,
+    control_burst: usize,
+) -> Result<Command, mpsc::RecvTimeoutError> {
+    if pending.is_empty() {
+        pending.push_back(
+            incoming
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_millis(20))?,
+        );
+    }
+    for command in incoming.lock().unwrap().try_iter().take(64) {
+        pending.push_back(command);
+    }
+    let prepares = |command: &Command| {
+        matches!(
+            command.request,
+            Request::Pin { .. } | Request::CheckpointPin { .. }
+        )
+    };
+    let prepare = pending.iter().position(prepares);
+    let control = pending.iter().position(|command| !prepares(command));
+    let index = if *controls >= control_burst {
+        prepare.or(control)
+    } else {
+        control.or(prepare)
+    }
+    .unwrap();
+    let command = pending.remove(index).unwrap();
+    *controls = if prepares(&command) {
+        0
+    } else {
+        controls.saturating_add(1)
+    };
+    Ok(command)
+}
+
 // A preparation slot is independent of metadata queue depth.
 struct ReadCredit(Arc<AtomicUsize>);
 impl Drop for ReadCredit {
@@ -138,6 +181,19 @@ impl<B: Backend> Shared<B> {
             self.queued.fetch_sub(1, Ordering::AcqRel);
         }
         let waited = command.enqueued.elapsed();
+        if !lookup {
+            if let Some(metrics) = self.metrics.lock().unwrap().as_ref() {
+                let stage = if matches!(
+                    command.request,
+                    Request::Pin { .. } | Request::CheckpointPin { .. }
+                ) {
+                    "l3_prepare_queue"
+                } else {
+                    "l3_control_queue"
+                };
+                metrics.stage(stage, "ok", waited.as_secs_f64());
+            }
+        }
         if lookup {
             if let Some(metrics) = self.metrics.lock().unwrap().as_ref() {
                 metrics.stage(
@@ -298,6 +354,7 @@ impl Service {
         }
         let name = settings.stamp.name.clone();
         let query_workers = settings.query_workers;
+        let control_burst = settings.max_records.saturating_mul(2);
         let shared = Arc::new(Shared {
             settings: Mutex::new(settings),
             slots: Mutex::new(HashMap::new()),
@@ -329,12 +386,16 @@ impl Service {
             let worker = thread::Builder::new()
                 .name(format!("ts-storage-{index}"))
                 .spawn(move || {
+                    let mut pending = VecDeque::new();
+                    let mut controls = 0;
                     while !stopped.load(Ordering::Acquire) {
-                        let command = {
+                        let command = if index < query_workers {
                             incoming
                                 .lock()
                                 .unwrap()
                                 .recv_timeout(Duration::from_millis(20))
+                        } else {
+                            source_command(&incoming, &mut pending, &mut controls, control_burst)
                         };
                         match command {
                             Ok(command) => {
@@ -776,6 +837,50 @@ mod tests {
             }))
         }
     }
+    #[test]
+    fn source_lifecycle_work_precedes_later_preparations_without_starvation() {
+        let (sender, receiver) = mpsc::channel();
+        let command = |request| Command {
+            request,
+            reused_pages: Vec::new(),
+            destinations: None,
+            enqueued: Instant::now(),
+        };
+        let lease = |id| PeerLeaseView {
+            reader: "reader".into(),
+            id,
+        };
+        sender
+            .send(command(Request::Pin { lease: lease(1) }))
+            .unwrap();
+        for id in 2..5 {
+            sender
+                .send(command(Request::Reading { lease: lease(id) }))
+                .unwrap();
+        }
+        sender
+            .send(command(Request::Pin { lease: lease(5) }))
+            .unwrap();
+        let receiver = Mutex::new(receiver);
+        let mut pending = VecDeque::new();
+        let mut controls = 0;
+        assert!(
+            matches!(source_command(&receiver, &mut pending, &mut controls, 2).unwrap().request, Request::Reading { lease } if lease.id == 2)
+        );
+        assert!(
+            matches!(source_command(&receiver, &mut pending, &mut controls, 2).unwrap().request, Request::Reading { lease } if lease.id == 3)
+        );
+        assert!(
+            matches!(source_command(&receiver, &mut pending, &mut controls, 2).unwrap().request, Request::Pin { lease } if lease.id == 1)
+        );
+        assert!(
+            matches!(source_command(&receiver, &mut pending, &mut controls, 2).unwrap().request, Request::Reading { lease } if lease.id == 4)
+        );
+        assert!(
+            matches!(source_command(&receiver, &mut pending, &mut controls, 2).unwrap().request, Request::Pin { lease } if lease.id == 5)
+        );
+    }
+
     struct Fixture {
         service: Service,
         query: Arc<Gate>,

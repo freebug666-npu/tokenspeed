@@ -24,6 +24,7 @@ use super::*;
 
 enum Command {
     Storage(storage_servicer::Service),
+    StoragePrepareTimeout(Option<i64>),
     Lookup(Vec<PeerLookupView>, i64),
     DevicePlan(Vec<PeerFetchView>, Instant),
     Metrics(
@@ -175,6 +176,14 @@ impl Peer {
             next_sample_us: 0,
             previous_totals: [0; 4],
         })
+    }
+
+    /// Set the storage I/O wait budget before issuing any lookup.
+    pub fn set_storage_prepare_timeout_us(&mut self, timeout_us: Option<i64>) {
+        match &mut self.driver {
+            Driver::Rounds(p) => p.set_storage_prepare_timeout_us(timeout_us),
+            Driver::Background(w) => w.send(Command::StoragePrepareTimeout(timeout_us)),
+        }
     }
 
     /// Attach the local L3 provider to the protocol owner before issuing lookups.
@@ -788,6 +797,9 @@ fn drive(
         loop {
             match commands.try_recv() {
                 Ok(Command::Storage(source)) => p.attach_storage_source(source),
+                Ok(Command::StoragePrepareTimeout(timeout_us)) => {
+                    p.set_storage_prepare_timeout_us(timeout_us)
+                }
                 Ok(Command::Lookup(lookups, scheduler_tick)) => {
                     for mut l in lookups {
                         l.holder = normalize_peer_holder(&l.holder).to_owned();

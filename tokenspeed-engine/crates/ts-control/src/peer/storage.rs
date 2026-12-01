@@ -180,10 +180,52 @@ pub struct Checkpoint {
     pub family: usize,
 }
 
+type QueryRows = HashMap<String, Vec<Replica>>;
+
+struct HistoryPage {
+    // A missing Full object rules out this page and every later checkpoint.
+    before_tokens: i32,
+    group_id: u32,
+    slot: i32,
+    objects: Vec<Arc<Object>>,
+}
+struct History {
+    max_tokens: i32,
+    layouts: Vec<Vec<HistoryPage>>,
+}
+impl History {
+    fn upper_bound(&self, known: &QueryRows, reused: &[ts_scheduler::PeerPageSlotView]) -> i32 {
+        let reused: HashSet<_> = reused.iter().map(|p| (p.group_id, p.slot)).collect();
+        self.layouts
+            .iter()
+            .map(|pages| {
+                let mut boundary = self.max_tokens;
+                for page in pages {
+                    if reused.contains(&(page.group_id, page.slot)) {
+                        continue;
+                    }
+                    if page.objects.iter().any(|object| {
+                        known.get(&object.key).is_some_and(|rows| {
+                            !rows
+                                .iter()
+                                .any(|row| row.bytes == object.bytes && !row.endpoint.is_empty())
+                        })
+                    }) {
+                        boundary = boundary.min(page.before_tokens);
+                    }
+                }
+                boundary
+            })
+            .max()
+            .unwrap_or(self.max_tokens)
+    }
+}
+
 /// One linear object inventory and the native matcher's interpretation of hits.
 pub struct LookupPlan {
     /// Build the sparse inventory only when the complete boundary is unavailable.
-    pub recovery: Option<Arc<dyn Fn() -> Result<LookupPlan, Error> + Send + Sync>>,
+    pub recovery: Option<Arc<dyn Fn(&QueryRows) -> Result<LookupPlan, Error> + Send + Sync>>,
+    history: Option<Arc<History>>,
     /// Absolute logical bound of this inventory, including its resource budget.
     pub max_tokens: i32,
     /// Physical objects in logical prefix order, possibly shared across ranks.
@@ -226,6 +268,7 @@ impl From<Vec<PrefixPlan>> for LookupPlan {
         }
         Self {
             recovery: None,
+            history: None,
             max_tokens: candidates.iter().map(|p| p.num_tokens).max().unwrap_or(0),
             objects: candidates
                 .iter()
@@ -316,7 +359,7 @@ pub fn query_inventory<B: Backend>(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    let next = query_one_inventory(&backend, recover()?, reused, limits, deadline, &known)?;
+    let next = query_one_inventory(&backend, recover(&known)?, reused, limits, deadline, &known)?;
     Ok(match (first, next) {
         (Some(first), Some(next)) => Some(if first.num_tokens() >= next.num_tokens() {
             first
@@ -427,12 +470,34 @@ fn query_one_inventory<B: Backend>(
             .filter(|o| !is_reused(o))
             .map(|o| o.key.as_str())
             .collect();
+        // Check the first missing history page before a large suffix. A cold
+        // layout can then be ruled out without querying its later KV or State.
+        // Once that page is confirmed, the rest stays a large batched query.
+        let mut first_history_slots = HashMap::<u32, i32>::new();
+        for object in candidate
+            .objects
+            .iter()
+            .filter(|o| plan.full_history_groups.contains(&o.group_id) && !is_reused(o))
+        {
+            first_history_slots
+                .entry(object.group_id)
+                .and_modify(|slot| *slot = (*slot).min(object.slot))
+                .or_insert(object.slot);
+        }
+        let history_probe: HashSet<_> = candidate
+            .objects
+            .iter()
+            .filter(|o| first_history_slots.get(&o.group_id) == Some(&o.slot))
+            .filter(|o| !is_reused(o) && !checked.contains(&o.key))
+            .map(|o| o.key.as_str())
+            .collect();
         let mut positions: Vec<_> = needed
             .iter()
+            .filter(|key| history_probe.is_empty() || history_probe.contains(**key))
             .filter_map(|key| (!checked.contains(*key)).then(|| inventory[*key].position))
             .collect();
         positions.sort_unstable();
-        positions.truncate(if checked.is_empty() {
+        positions.truncate(if checked.len() < limits.max_query_keys.min(1024) {
             limits.max_query_keys.min(1024)
         } else {
             limits.max_query_keys
@@ -594,12 +659,21 @@ impl LookupContext {
             )
             .map_err(|e| Error(e.to_string()))?;
         let mut plan = self.plan_metadata(prompt, weight_version, prefix, reused, metadata)?;
+        let history = plan.history.clone();
         let context = self.clone();
         let prompt = prompt.clone();
         let weight_version = weight_version.to_owned();
         let prefix = prefix.to_owned();
         let reused = reused.to_vec();
-        plan.recovery = Some(Arc::new(move || {
+        plan.recovery = Some(Arc::new(move |known| {
+            let bound = history
+                .as_ref()
+                .map_or(boundary, |history| history.upper_bound(known, &reused));
+            if bound <= 0 {
+                return Ok(Vec::<PrefixPlan>::new().into());
+            }
+            let mut prompt = prompt.clone();
+            prompt.max_tokens = prompt.max_tokens.min(bound);
             context.inventory(&prompt, &weight_version, &prefix, &reused)
         }));
         Ok(plan)
@@ -832,6 +906,10 @@ impl LookupContext {
             })
             .collect::<Result<_, _>>()?;
         let mut ordered = Vec::new();
+        let mut history = History {
+            max_tokens: boundary,
+            layouts: Vec::new(),
+        };
         for (variant, plan) in variants.into_iter().enumerate() {
             if metadata.objects.is_empty() {
                 continue;
@@ -875,6 +953,7 @@ impl LookupContext {
                 }
                 per_key[index % metadata.objects.len()].push(Arc::new(object));
             }
+            let mut history_pages = Vec::new();
             for (index, objects) in per_key.into_iter().enumerate() {
                 let group = metadata.objects[index].key.group_id;
                 if !objects.is_empty() {
@@ -906,6 +985,17 @@ impl LookupContext {
                             Arc::clone(entry.insert(Arc::new(PhysicalKeys { indices, bytes })))
                         }
                     };
+                    if full_history_groups.contains(&group) {
+                        let end = boundaries
+                            .get(metadata.objects[index].key.content_hash.as_str())
+                            .ok_or_else(|| Error("history hash has no prompt boundary".into()))?;
+                        history_pages.push(HistoryPage {
+                            before_tokens: *end - grain,
+                            group_id: group,
+                            slot,
+                            objects: objects.clone(),
+                        });
+                    }
                     choices[index].push(Dependencies {
                         objects,
                         physical,
@@ -913,6 +1003,7 @@ impl LookupContext {
                     });
                 }
             }
+            history.layouts.push(history_pages);
         }
         for alternatives in &choices {
             for dependency in alternatives {
@@ -938,6 +1029,7 @@ impl LookupContext {
         let resolver = scheduler.clone();
         Ok(LookupPlan {
             recovery: None,
+            history: Some(Arc::new(history)),
             max_tokens: boundary,
             objects: ordered,
             fallback_tokens,
@@ -1884,6 +1976,74 @@ mod tests {
         .unwrap();
         assert!(result.is_none());
         assert_eq!(backend.state.lock().unwrap().queries, 1);
+    }
+
+    fn history_page(key: &str, before_tokens: i32, rank: usize) -> HistoryPage {
+        HistoryPage {
+            before_tokens,
+            group_id: 0,
+            slot: before_tokens / 128,
+            objects: vec![Arc::new(Object {
+                key: key.into(),
+                rank,
+                group_id: 0,
+                slot: before_tokens / 128,
+                bytes: 16,
+                fragments: Arc::from([]),
+            })],
+        }
+    }
+    #[test]
+    fn history_gaps_preserve_unqueried_and_alternative_source_layouts() {
+        let history = History {
+            max_tokens: 1024,
+            layouts: vec![
+                vec![history_page("a", 128, 0)],
+                vec![history_page("b", 512, 0)],
+            ],
+        };
+        let mut known = QueryRows::new();
+        assert_eq!(history.upper_bound(&known, &[]), 1024);
+        known.insert("a".into(), Vec::new());
+        assert_eq!(history.upper_bound(&known, &[]), 1024);
+        known.insert("b".into(), Vec::new());
+        assert_eq!(history.upper_bound(&known, &[]), 512);
+        // A State miss is not a missing Full page.
+        known.insert("state".into(), Vec::new());
+        assert_eq!(history.upper_bound(&known, &[]), 512);
+    }
+    #[test]
+    fn history_bounds_require_every_owner_and_validate_object_sizes() {
+        let mut page = history_page("rank0", 256, 0);
+        page.objects.extend(history_page("rank1", 256, 1).objects);
+        let history = History {
+            max_tokens: 1024,
+            layouts: vec![vec![page]],
+        };
+        let replica = |bytes| Replica {
+            endpoint: "provider".into(),
+            bytes,
+            generation: [1, 1],
+        };
+        let mut known = QueryRows::from([
+            ("rank0".into(), vec![replica(16)]),
+            ("rank1".into(), vec![replica(15)]),
+        ]);
+        assert_eq!(history.upper_bound(&known, &[]), 256);
+        known.get_mut("rank1").unwrap()[0] = replica(16);
+        assert_eq!(history.upper_bound(&known, &[]), 1024);
+        known.get_mut("rank1").unwrap()[0].endpoint.clear();
+        assert_eq!(history.upper_bound(&known, &[]), 256);
+        assert_eq!(
+            history.upper_bound(
+                &known,
+                &[ts_scheduler::PeerPageSlotView {
+                    group_id: 0,
+                    slot: 2
+                }]
+            ),
+            1024
+        );
     }
 
     #[test]

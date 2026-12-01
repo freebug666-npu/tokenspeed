@@ -112,6 +112,7 @@ pub struct Landing {
     last_renewal_us: i64,
     retried_release: bool,
     timeouts: Timeouts,
+    prepare_timeout_us: i64,
     /// Each member's read outcome, once reported.
     outcomes: Vec<Option<ReadOutcome>>,
     /// The pin's pages, once it held.
@@ -156,12 +157,23 @@ impl Landing {
                 retried_release: false,
                 deadline_us: deadline(now_us, timeouts.answer_us),
                 timeouts,
+                prepare_timeout_us: timeouts.answer_us,
                 outcomes: vec![None; members],
                 pinned: None,
                 prepared: false,
             },
             action,
         )
+    }
+
+    /// Storage preparation performs data I/O; its budget can exceed a
+    /// metadata control round trip. Configure identically on every member.
+    pub(super) fn set_prepare_timeout_us(&mut self, timeout_us: i64) {
+        assert!(timeout_us > 0);
+        self.prepare_timeout_us = timeout_us;
+        if self.phase == Phase::Pin {
+            self.deadline_us = deadline(self.phase_us, timeout_us);
+        }
     }
 
     pub(super) fn observe_with(
@@ -245,7 +257,7 @@ impl Landing {
             return None;
         }
         self.transition(Phase::Pin, "ok", now_us);
-        self.deadline_us = deadline(now_us, self.timeouts.answer_us);
+        self.deadline_us = deadline(now_us, self.prepare_timeout_us);
         Some(Action::SendPin)
     }
 
@@ -396,7 +408,12 @@ impl Landing {
             self.phase,
             Phase::Layout | Phase::Pin | Phase::Release { .. }
         ) {
-            self.deadline_us = deadline(at, self.timeouts.answer_us);
+            let timeout = if self.phase == Phase::Pin {
+                self.prepare_timeout_us
+            } else {
+                self.timeouts.answer_us
+            };
+            self.deadline_us = deadline(at, timeout);
         }
     }
 
@@ -478,6 +495,34 @@ mod tests {
         quarantine_us: 1000,
         push_us: 500,
     };
+
+    #[test]
+    fn preparation_io_budget_does_not_extend_layout_control_timeout() {
+        let (mut pin, _) = Landing::new(fetch(), 2, true, 0, TIMEOUTS);
+        pin.set_prepare_timeout_us(400);
+        pin.tick(200);
+        assert_eq!(pin.phase, Phase::Pin);
+        assert!(!pin.unanswered_pin(399));
+        pin.tick(400);
+        assert!(matches!(pin.phase, Phase::Done(0)));
+
+        let (mut layout, _) = Landing::new(fetch(), 2, false, 0, TIMEOUTS);
+        layout.set_prepare_timeout_us(400);
+        layout.tick(100);
+        assert!(matches!(layout.phase, Phase::Done(0)));
+    }
+
+    #[test]
+    fn preparation_budget_starts_after_layout_and_actual_send() {
+        let (mut landing, _) = Landing::new(fetch(), 2, false, 0, TIMEOUTS);
+        landing.set_prepare_timeout_us(400);
+        assert_eq!(landing.layout_known(50), Some(Action::SendPin));
+        landing.tick(200);
+        assert_eq!(landing.phase, Phase::Pin);
+        landing.sent(100);
+        assert!(!landing.unanswered_pin(499));
+        assert!(landing.unanswered_pin(500));
+    }
 
     fn page(slot: i32) -> PeerPageView {
         PeerPageView {

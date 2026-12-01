@@ -549,6 +549,7 @@ impl PeerFence {
 struct Protocol {
     progress: PeerProgress,
     storage_source: Option<storage_servicer::Service>,
+    storage_prepare_timeout_us: Option<i64>,
     storage_layout: Option<Arc<registered::Replica>>,
     settings: PeerSettings,
     /// The namespace this member reads and serves under; a weight update
@@ -618,6 +619,7 @@ impl Protocol {
             .transpose()?;
         Ok(Self {
             storage_source: None,
+            storage_prepare_timeout_us: None,
             storage_layout: None,
             identity: settings.identity(progress),
             settings,
@@ -650,6 +652,13 @@ impl Protocol {
             unplaced: Vec::new(),
             self_lookup_answers: Vec::new(),
         })
+    }
+
+    /// Configure the storage I/O budget on every replica member, including
+    /// members that do not own the source broker.
+    pub fn set_storage_prepare_timeout_us(&mut self, timeout_us: Option<i64>) {
+        assert!(timeout_us.is_none_or(|value| value > 0));
+        self.storage_prepare_timeout_us = timeout_us;
     }
 
     /// Own the startup-selected storage source broker on member zero. It uses
@@ -1046,8 +1055,16 @@ impl Protocol {
                 layout_known = known,
                 "peer landing started"
             );
+            let prepare_timeout_us = fetch
+                .holder
+                .starts_with("l3@")
+                .then_some(self.storage_prepare_timeout_us)
+                .flatten();
             let (mut landing, action) =
                 Landing::new(fetch, self.members, known, now_us, self.settings.timeouts);
+            if let Some(timeout_us) = prepare_timeout_us {
+                landing.set_prepare_timeout_us(timeout_us.max(self.settings.timeouts.answer_us));
+            }
             landing.device_times = device_times;
             if self.member == 0 {
                 landing.observe_with(self.metrics.clone());

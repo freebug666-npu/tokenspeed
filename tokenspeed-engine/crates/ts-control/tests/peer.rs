@@ -1964,7 +1964,6 @@ mod storage_restore {
                 prepared, expected_keys,
                 "only suffix data may be staged from SSD"
             );
-            assert_eq!(*queries.lock(), 1);
             assert_eq!(*live.lock(), 0);
             assert_eq!(budget.usage(), (0, 0));
             assert_eq!(reader.peer.num_landings(), 0);

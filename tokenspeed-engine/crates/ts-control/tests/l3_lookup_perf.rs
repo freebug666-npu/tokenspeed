@@ -60,10 +60,20 @@ fn interpreter() {
 }
 struct Present {
     keys: HashSet<String>,
+    allowed_queries: Option<HashSet<String>>,
 }
 impl Backend for Present {
     type Prepared = offload::PreparedLease;
     fn query(&self, keys: &[String]) -> Result<Vec<Vec<offload::Replica>>, Error> {
+        if self
+            .allowed_queries
+            .as_ref()
+            .is_some_and(|allowed| keys.iter().any(|key| !allowed.contains(key)))
+        {
+            return Err(Error(
+                "cold history must not query later pages or State".into(),
+            ));
+        }
         Ok(keys
             .iter()
             .map(|k| {
@@ -163,21 +173,45 @@ result=ts.Scheduler(cfg)
                 .collect(),
             max_tokens: length,
         };
-        for sparse in [false, true] {
+        for scenario in ["full", "sparse-state", "partial-history", "empty"] {
             let start = Instant::now();
             let plan = context.plan(&prompt, "v1", "profile", &[]).unwrap();
             let plan_us = start.elapsed().as_micros();
             let objects = plan.objects.len();
-            let checkpoint = if sparse { 8192 } else { length };
+            let checkpoint = if scenario == "full" { length } else { 8192 };
             let hash = &prompt.prefix_hashes[(checkpoint / 128 - 1) as usize];
             let persisted = context.inventory(&prompt, "v1", "profile", &[]).unwrap();
+            let partial = context
+                .plan(
+                    &ts_control::peer::wire::Prompt {
+                        max_tokens: checkpoint,
+                        ..prompt.clone()
+                    },
+                    "v1",
+                    "profile",
+                    &[],
+                )
+                .unwrap();
             let backend = Present {
-                keys: persisted
-                    .objects
-                    .iter()
-                    .filter(|o| o.group_id != 1 || o.key.contains(hash))
-                    .map(|o| o.key.clone())
-                    .collect(),
+                allowed_queries: (scenario == "empty").then(|| {
+                    plan.objects
+                        .iter()
+                        .filter(|o| o.group_id == 0 && o.slot == 0)
+                        .map(|o| o.key.clone())
+                        .collect()
+                }),
+                keys: if scenario == "empty" {
+                    HashSet::new()
+                } else if scenario == "partial-history" {
+                    partial.objects.iter().map(|o| o.key.clone()).collect()
+                } else {
+                    persisted
+                        .objects
+                        .iter()
+                        .filter(|o| scenario == "full" || o.group_id != 1 || o.key.contains(hash))
+                        .map(|o| o.key.clone())
+                        .collect()
+                },
             };
             let start = Instant::now();
             let hit = storage::query_inventory(
@@ -187,11 +221,14 @@ result=ts.Scheduler(cfg)
                 limits,
                 Instant::now() + Duration::from_secs(30),
             )
-            .unwrap()
             .unwrap();
             let query_us = start.elapsed().as_micros();
-            assert_eq!(hit.num_tokens(), checkpoint);
-            eprintln!("L3_LOOKUP_PROFILE keys={} tokens={length} sparse={sparse} objects={objects} plan_us={plan_us} probe_us={query_us}",limits.max_query_keys);
+            if scenario == "empty" {
+                assert!(hit.is_none());
+            } else {
+                assert_eq!(hit.unwrap().num_tokens(), checkpoint);
+            }
+            eprintln!("L3_LOOKUP_PROFILE keys={} tokens={length} scenario={scenario} objects={objects} plan_us={plan_us} probe_us={query_us}",limits.max_query_keys);
         }
     }
 }
