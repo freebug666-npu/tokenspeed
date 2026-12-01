@@ -938,15 +938,23 @@ namespace. The native bridge is found beside the Store library, or through
 optional advanced JSON overrides; it cannot select a different master or tenant.
 There is no separate L3 query port. Defaults are a 500 ms scheduler lookup wait,
 2 s per native RPC, 15 s record lifetime, provider-owned source lifetime,
-4096 minimum extra tokens, at most 65536 restored tokens (also bounded by model
-context), 1024 keys per query batch, 4 concurrent preparations, a 512 MiB
-source budget and per-request cap, and 128 MiB source batches (at most 8).
-These limits are conservative defaults, not predictions of every model's cost.
-The byte cap covers the complete checkpoint across all owners, including State
-and Draft dependencies, after deduplication. It is not a per-rank allowance:
-even an 8K prefix may exceed 256 MiB. Increasing this cap does not eagerly
-allocate source buffers or increase the inference Host cache; provider capacity
-and source credits still bound actual preparation.
+4096 minimum extra tokens, restoration bounded by the model context, 8192 keys
+per metadata batch and 4 concurrent preparations. Source prepare batches start
+at 128 MiB and automatically fit a larger indivisible source object, up to the
+native 2 GiB limit; explicit batch sizes remain hard limits.
+The first history probe stays at most 1024 keys so cold gaps stop early. There
+is no default whole-prefix byte ceiling or source-batch-count ceiling: State and
+Draft can make a valid long checkpoint much larger than one transfer batch.
+Explicit per-request and aggregate source quotas remain available and are
+preserved. Removing an optional logical ceiling allocates no memory eagerly.
+Providers enforce their actual registered staging capacity, ordinary admission
+budgets L1, and source leases retain their existing retirement rules. The native
+adapter advertises its metadata key limit; older ABI-4 adapters remain usable
+through 1024-key batches. Prepare RPCs still accept at most 1024 keys and 2 GiB.
+The longest complete boundary is queried first. Only a miss builds the full
+sparse-checkpoint inventory, reusing this attempt's rows. Positive RPC batches
+reuse their optimistic dependency plan; required misses invalidate it. A final
+native match revalidates local pages and every owner before returning a hit.
 A no-hit, timeout, source-budget rejection or retired read failure resumes the
 ordinary compute path without repeatedly querying the same request.
 

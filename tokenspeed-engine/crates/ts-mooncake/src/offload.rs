@@ -74,6 +74,7 @@ pub struct Client {
     call: Call,
     free: Free,
     observer: Mutex<Option<QueryObserver>>,
+    query_key_limit: usize,
     _library: libloading::Library,
 }
 
@@ -125,6 +126,15 @@ impl Client {
                     .get(b"ts_mooncake_offload_free")
                     .map_err(|e| Error(e.to_string()))?,
                 observer: Mutex::new(None),
+                query_key_limit: match library
+                    .get::<unsafe extern "C" fn() -> u64>(b"ts_mooncake_offload_query_key_limit")
+                {
+                    Ok(limit) => usize::try_from(limit())
+                        .ok()
+                        .filter(|n| (1..=8192).contains(n))
+                        .ok_or_else(|| Error("invalid native query key limit".into()))?,
+                    Err(_) => 1024,
+                },
                 _library: library,
             }))
         }
@@ -188,7 +198,26 @@ impl Client {
         keys: &[String],
         timeout: Duration,
     ) -> Result<Vec<Vec<Replica>>, Error> {
-        validate_keys(tenant, keys)?;
+        validate_keys(tenant, keys, 8192)?;
+        let started = Instant::now();
+        let mut rows = Vec::with_capacity(keys.len());
+        for batch in keys.chunks(self.query_key_limit) {
+            let remaining = timeout
+                .checked_sub(started.elapsed())
+                .filter(|d| !d.is_zero())
+                .ok_or_else(|| Error("metadata query deadline elapsed".into()))?;
+            rows.extend(self.query_batch(endpoint, tenant, batch, remaining)?);
+        }
+        Ok(rows)
+    }
+
+    fn query_batch(
+        &self,
+        endpoint: &str,
+        tenant: &str,
+        keys: &[String],
+        timeout: Duration,
+    ) -> Result<Vec<Vec<Replica>>, Error> {
         #[derive(Deserialize)]
         struct Reply {
             objects: Vec<Value>,
@@ -228,7 +257,7 @@ impl Client {
         generations: &[[u64; 2]],
         timeout: Duration,
     ) -> Result<PreparedLease, Error> {
-        validate_keys(tenant, keys)?;
+        validate_keys(tenant, keys, 1024)?;
         if sizes.len() != keys.len()
             || generations.len() != keys.len()
             || sizes.iter().any(|n| *n == 0)
@@ -297,12 +326,12 @@ fn timeout_ms(timeout: Duration) -> Result<u64, Error> {
     Ok(millis)
 }
 
-fn validate_keys(tenant: &str, keys: &[String]) -> Result<(), Error> {
+fn validate_keys(tenant: &str, keys: &[String], max_keys: usize) -> Result<(), Error> {
     if tenant.is_empty()
         || tenant.len() > 4096
         || tenant.contains('\0')
         || keys.is_empty()
-        || keys.len() > 1024
+        || keys.len() > max_keys
         || keys
             .iter()
             .any(|key| key.is_empty() || key.len() > 4096 || key.contains('\0'))
@@ -383,6 +412,49 @@ impl ReadingLease {
 mod tests {
     use super::*;
     #[test]
+    fn older_query_limit_splits_batches_without_reordering_rows() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn rpc(
+            _: *const c_char,
+            _: *const c_char,
+            body: *const c_char,
+        ) -> *mut c_char {
+            let input: Value =
+                serde_json::from_str(unsafe { CStr::from_ptr(body) }.to_str().unwrap()).unwrap();
+            let keys = input["keys"].as_array().unwrap();
+            assert!(keys.len() <= 1024);
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            let objects: Vec<_> = keys
+                .iter()
+                .map(|key| json!({"ssd":[{"endpoint":key,"bytes":16,"generation":[1,1]}]}))
+                .collect();
+            CString::new(json!({"objects":objects}).to_string())
+                .unwrap()
+                .into_raw()
+        }
+        unsafe extern "C" fn free(raw: *mut c_char) {
+            drop(unsafe { CString::from_raw(raw) });
+        }
+        let client = Client {
+            call: rpc,
+            free,
+            observer: Mutex::new(None),
+            query_key_limit: 1024,
+            _library: libloading::os::unix::Library::this().into(),
+        };
+        let keys: Vec<_> = (0..3000).map(|i| format!("provider-{i}")).collect();
+        let rows = client
+            .query("127.0.0.1:1234", "test", &keys, Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(CALLS.load(Ordering::SeqCst), 3);
+        assert_eq!(rows.len(), keys.len());
+        for (key, row) in keys.iter().zip(rows) {
+            assert_eq!(row[0].endpoint, *key);
+        }
+    }
+
+    #[test]
     fn provider_lifetime_controls_admission_and_publication() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -403,6 +475,7 @@ mod tests {
             call: release,
             free,
             observer: Mutex::new(None),
+            query_key_limit: 1024,
             _library: libloading::os::unix::Library::this().into(),
         });
         let lease = |expires| PreparedLease {
@@ -542,10 +615,12 @@ mod tests {
 
     #[test]
     fn inputs_and_timeouts_are_bounded_before_native_calls() {
-        assert!(validate_keys("default", &["object".into()]).is_ok());
-        assert!(validate_keys("default", &["a\0b".into()]).is_err());
-        assert!(validate_keys("default", &vec!["key".into(); 1025]).is_err());
-        assert!(validate_keys("", &["object".into()]).is_err());
+        assert!(validate_keys("default", &["object".into()], 8192).is_ok());
+        assert!(validate_keys("default", &["a\0b".into()], 8192).is_err());
+        assert!(validate_keys("default", &vec!["key".into(); 1025], 1024).is_err());
+        assert!(validate_keys("default", &vec!["key".into(); 8192], 8192).is_ok());
+        assert!(validate_keys("default", &vec!["key".into(); 8193], 8192).is_err());
+        assert!(validate_keys("", &["object".into()], 8192).is_err());
         assert!(timeout_ms(Duration::ZERO).is_err());
         assert!(timeout_ms(Duration::from_secs(11)).is_err());
         assert_eq!(timeout_ms(Duration::from_millis(200)).unwrap(), 200);

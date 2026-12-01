@@ -32,6 +32,35 @@ pub(super) struct Settings {
     l3: ts_l3::Settings,
     grain: i32,
 }
+
+/// Optional reader quotas; providers still enforce their physical arena limits.
+fn source_limit(knobs: &Value, key: &str) -> Result<u64, String> {
+    match &knobs[key] {
+        Value::Null => Ok(u64::MAX),
+        value => value
+            .as_u64()
+            .filter(|&n| n > 0)
+            .ok_or_else(|| format!("invalid direct L3 {key}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::source_limit;
+    use serde_json::json;
+
+    #[test]
+    fn optional_source_quota_preserves_explicit_limits() {
+        assert_eq!(source_limit(&json!({"bytes": null}), "bytes"), Ok(u64::MAX));
+        assert_eq!(
+            source_limit(&json!({"bytes": 2_147_483_648u64}), "bytes"),
+            Ok(2_147_483_648)
+        );
+        for value in [json!(0), json!(-1), json!(true), json!("unlimited")] {
+            assert!(source_limit(&json!({"bytes": value}), "bytes").is_err());
+        }
+    }
+}
 impl Settings {
     pub(super) fn from_python(value: &Bound<'_, PyAny>) -> PyResult<Option<Self>> {
         if value.is_none() {
@@ -95,12 +124,22 @@ impl Settings {
                 return Err("direct L3 and registered Peer cache layouts disagree".into());
             }
         }
+        let source_budget_bytes = source_limit(&self.knobs, "source_budget_bytes")?;
         let limits = source::Limits {
             max_query_keys: number("max_query_keys")? as usize,
             max_candidates: number("max_candidates")? as usize,
-            max_prepare_bytes: number("max_prepare_bytes")?,
-            max_source_batch_bytes: number("max_source_batch_bytes")?,
-            max_source_batches: number("max_source_batches")? as usize,
+            max_prepare_bytes: source_limit(&self.knobs, "max_prepare_bytes")?
+                .min(source_budget_bytes),
+            max_source_batch_bytes: if self.knobs["max_source_batch_bytes"].is_null() {
+                0
+            } else {
+                number("max_source_batch_bytes")?
+            },
+            max_source_batches: if self.knobs["max_source_batches"].is_null() {
+                usize::MAX
+            } else {
+                usize::try_from(number("max_source_batches")?).map_err(|e| e.to_string())?
+            },
         };
         let max_restore =
             i32::try_from(number("max_restore_tokens")?).map_err(|e| e.to_string())?;
@@ -177,8 +216,7 @@ impl Settings {
             tenant,
             timeout: Duration::from_millis(number("rpc_timeout_ms")?),
         };
-        let budget =
-            source::SourceBudget::new(number("source_budget_bytes")?).map_err(|e| e.to_string())?;
+        let budget = source::SourceBudget::new(source_budget_bytes).map_err(|e| e.to_string())?;
         let service =
             storage_servicer::Service::start(settings, planner, local_prefix, backend, budget)
                 .map_err(|e| e.to_string())?;

@@ -167,6 +167,7 @@ impl<B: Backend> Shared<B> {
                         &self.backend,
                         &self.budget,
                         &mut HashMap::new(),
+                        None,
                     )
                     .1,
                 )
@@ -222,6 +223,7 @@ impl<B: Backend> Shared<B> {
             slot.credit = Some(ReadCredit(self.active.clone()));
         }
         let started = Instant::now();
+        let metrics = self.metrics.lock().unwrap().clone();
         let reply = handle(
             command,
             &settings,
@@ -230,6 +232,7 @@ impl<B: Backend> Shared<B> {
             &self.backend,
             &self.budget,
             &mut slot.records,
+            metrics.as_ref(),
         )
         .1;
         if !slot
@@ -533,6 +536,7 @@ fn handle<B: Backend>(
     backend: &B,
     budget: &SourceBudget,
     records: &mut HashMap<PeerLeaseView, Record<B::Prepared>>,
+    metrics: Option<&Arc<ts_metrics::PeerMetrics>>,
 ) -> (String, Reply) {
     let Command {
         request,
@@ -567,15 +571,33 @@ fn handle<B: Backend>(
                 if prompt.max_tokens - local < settings.min_extra_tokens {
                     return Ok(None);
                 }
-                let plan = planner(&prompt, &settings.weight_version, &reused_pages)?;
-                let Some(hit) = storage::query_inventory(
+                let started = Instant::now();
+                let plan = planner(&prompt, &settings.weight_version, &reused_pages);
+                if let Some(metrics) = metrics {
+                    metrics.stage(
+                        "l3_plan",
+                        if plan.is_ok() { "ok" } else { "error" },
+                        started.elapsed().as_secs_f64(),
+                    );
+                }
+                let plan = plan?;
+                let started = Instant::now();
+                let result = storage::query_inventory(
                     backend,
                     plan,
                     &reused_pages,
                     settings.limits,
                     enqueued + settings.query_timeout,
-                )?
-                else {
+                );
+                if let Some(metrics) = metrics {
+                    let outcome = match &result {
+                        Ok(Some(_)) => "hit",
+                        Ok(None) => "miss",
+                        Err(_) => "error",
+                    };
+                    metrics.stage("l3_probe", outcome, started.elapsed().as_secs_f64());
+                }
+                let Some(hit) = result? else {
                     return Ok(None);
                 };
                 if hit.num_tokens() - local < settings.min_extra_tokens

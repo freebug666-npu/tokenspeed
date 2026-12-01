@@ -87,7 +87,7 @@ impl PrefixPlan {
         layouts: &[HostLayout],
         max_keys: usize,
     ) -> Result<Option<Self>, Error> {
-        if layouts.is_empty() || key_prefix.is_empty() || max_keys == 0 || max_keys > 1024 {
+        if layouts.is_empty() || key_prefix.is_empty() || max_keys == 0 || max_keys > 1_048_576 {
             return Err(Error("invalid prefix metadata budget or namespace".into()));
         }
         let metadata = scheduler
@@ -106,7 +106,7 @@ impl PrefixPlan {
         layouts: &[HostLayout],
         max_keys: usize,
     ) -> Result<Option<Self>, Error> {
-        if layouts.is_empty() || key_prefix.is_empty() || max_keys == 0 || max_keys > 1024 {
+        if layouts.is_empty() || key_prefix.is_empty() || max_keys == 0 || max_keys > 1_048_576 {
             return Err(Error("invalid prefix metadata budget or namespace".into()));
         }
         let metadata = scheduler
@@ -182,10 +182,12 @@ pub struct Checkpoint {
 
 /// One linear object inventory and the native matcher's interpretation of hits.
 pub struct LookupPlan {
+    /// Build the sparse inventory only when the complete boundary is unavailable.
+    pub recovery: Option<Arc<dyn Fn() -> Result<LookupPlan, Error> + Send + Sync>>,
     /// Absolute logical bound of this inventory, including its resource budget.
     pub max_tokens: i32,
     /// Physical objects in logical prefix order, possibly shared across ranks.
-    pub objects: Vec<Object>,
+    pub objects: Vec<Arc<Object>>,
     /// Source checkpoint objects; native inventories retain State only.
     pub fallback_tokens: HashMap<String, Checkpoint>,
     /// Prefix-closed Full groups; sliding-window holes do not bound State search.
@@ -223,8 +225,12 @@ impl From<Vec<PrefixPlan>> for LookupPlan {
             }
         }
         Self {
+            recovery: None,
             max_tokens: candidates.iter().map(|p| p.num_tokens).max().unwrap_or(0),
-            objects: candidates.iter().flat_map(|p| p.objects.clone()).collect(),
+            objects: candidates
+                .iter()
+                .flat_map(|p| p.objects.iter().cloned().map(Arc::new))
+                .collect(),
             fallback_tokens,
             full_history_groups: HashSet::new(),
             resolve: Arc::new(move |hits, reused| {
@@ -245,14 +251,91 @@ impl From<Vec<PrefixPlan>> for LookupPlan {
 
 /// Query each physical key once, in bounded RPC batches. Failed object rows are
 /// unavailable facts; only the native matcher decides whether a prefix resumes.
+/// Query the complete boundary before building sparse checkpoint metadata.
+/// Cache rows only within this attempt: fallback does not repeat Master RPCs,
+/// while every later business request observes fresh metadata/protection.
 pub fn query_inventory<B: Backend>(
+    backend: &B,
+    mut plan: LookupPlan,
+    reused: &[ts_scheduler::PeerPageSlotView],
+    limits: Limits,
+    deadline: std::time::Instant,
+) -> Result<Option<Hit>, Error> {
+    struct Cached<'a, B: Backend> {
+        backend: &'a B,
+        rows: Mutex<HashMap<String, Vec<Replica>>>,
+    }
+    impl<B: Backend> Backend for Cached<'_, B> {
+        type Prepared = B::Prepared;
+        fn query(&self, keys: &[String]) -> Result<Vec<Vec<Replica>>, Error> {
+            let missing: Vec<_> = {
+                let rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
+                keys.iter()
+                    .filter(|key| !rows.contains_key(*key))
+                    .cloned()
+                    .collect()
+            };
+            if !missing.is_empty() {
+                let found = self.backend.query(&missing)?;
+                if found.len() != missing.len() {
+                    return Err(Error("query result shape mismatch".into()));
+                }
+                let mut rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
+                rows.extend(missing.into_iter().zip(found));
+            }
+            let rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(keys.iter().map(|key| rows[key].clone()).collect())
+        }
+        fn prepare(
+            &self,
+            endpoint: &str,
+            keys: &[String],
+            bytes: &[u64],
+            generations: &[[u64; 2]],
+        ) -> Result<Self::Prepared, Error> {
+            self.backend.prepare(endpoint, keys, bytes, generations)
+        }
+    }
+    let backend = Cached {
+        backend,
+        rows: Mutex::new(HashMap::new()),
+    };
+    let recovery = plan.recovery.take();
+    let bound = plan.max_tokens;
+    let first = query_one_inventory(&backend, plan, reused, limits, deadline, &HashMap::new())?;
+    if first.as_ref().is_some_and(|hit| hit.num_tokens() >= bound)
+        || std::time::Instant::now() >= deadline
+    {
+        return Ok(first);
+    }
+    let Some(recover) = recovery else {
+        return Ok(first);
+    };
+    let known = backend
+        .rows
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let next = query_one_inventory(&backend, recover()?, reused, limits, deadline, &known)?;
+    Ok(match (first, next) {
+        (Some(first), Some(next)) => Some(if first.num_tokens() >= next.num_tokens() {
+            first
+        } else {
+            next
+        }),
+        (first, next) => first.or(next),
+    })
+}
+
+fn query_one_inventory<B: Backend>(
     backend: &B,
     plan: LookupPlan,
     reused: &[ts_scheduler::PeerPageSlotView],
     limits: Limits,
     deadline: std::time::Instant,
+    known: &HashMap<String, Vec<Replica>>,
 ) -> Result<Option<Hit>, Error> {
-    if limits.max_query_keys == 0 || limits.max_query_keys > 1024 {
+    if limits.max_query_keys == 0 || limits.max_query_keys > 8192 {
         return Err(Error("invalid query batch size".into()));
     }
     let reused_pages: HashSet<_> = reused.iter().map(|p| (p.group_id, p.slot)).collect();
@@ -293,22 +376,42 @@ pub fn query_inventory<B: Backend>(
     let mut locations = HashMap::new();
     let mut checked = HashSet::new();
     let mut missed_checkpoints: Vec<&Checkpoint> = Vec::new();
-    let mut selected = (plan.resolve)(&HashSet::new(), reused)?;
-    loop {
-        if selected
-            .as_ref()
-            .is_some_and(|hit| hit.num_tokens >= plan.max_tokens)
+    for (key, rows) in known {
+        let Some(object) = inventory.get(key) else {
+            continue;
+        };
+        if let Some(replica) = rows
+            .iter()
+            .filter(|r| r.bytes == object.bytes && !r.endpoint.is_empty())
+            .min_by(|a, b| a.endpoint.cmp(&b.endpoint))
         {
-            break;
+            locations.insert(key.clone(), replica.clone());
+        } else if let Some(checkpoint) = plan.fallback_tokens.get(key) {
+            missed_checkpoints.push(checkpoint);
         }
-        let potential: HashSet<String> = inventory
-            .keys()
-            .filter(|key| !checked.contains(*key) || locations.contains_key(*key))
-            .cloned()
-            .collect();
-        let possible = (plan.resolve)(&potential, reused)?;
-        if possible.as_ref().map_or(0, |p| p.num_tokens)
-            <= selected.as_ref().map_or(0, |p| p.num_tokens)
+        checked.insert(key.clone());
+    }
+
+    let mut possible: Option<PrefixPlan> = None;
+    loop {
+        if possible.is_none() {
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            let potential: HashSet<String> = inventory
+                .keys()
+                .filter(|key| !checked.contains(*key) || locations.contains_key(*key))
+                .cloned()
+                .collect();
+            possible = (plan.resolve)(&potential, reused)?;
+        }
+        let Some(candidate) = possible.as_ref() else {
+            break;
+        };
+        if candidate
+            .objects
+            .iter()
+            .all(|o| is_reused(o) || locations.contains_key(&o.key))
         {
             break;
         }
@@ -318,8 +421,7 @@ pub fn query_inventory<B: Backend>(
         // The native matcher has already accounted for history holes, local
         // pages, State boundaries and byte budgets. Prioritize dependencies
         // of its best remaining prefix, preserving the inventory's KV order.
-        let possible = possible.expect("a positive bound has a prefix plan");
-        let needed: HashSet<_> = possible
+        let needed: HashSet<_> = candidate
             .objects
             .iter()
             .filter(|o| !is_reused(o))
@@ -330,17 +432,21 @@ pub fn query_inventory<B: Backend>(
             .filter_map(|key| (!checked.contains(*key)).then(|| inventory[*key].position))
             .collect();
         positions.sort_unstable();
-        positions.truncate(limits.max_query_keys);
+        positions.truncate(if checked.is_empty() {
+            limits.max_query_keys.min(1024)
+        } else {
+            limits.max_query_keys
+        });
         let mut batch: Vec<_> = positions.into_iter().map(|i| keys[i].clone()).collect();
         // Once the history is confirmed, batch lower checkpoints so sparse
         // State does not cost one RPC per boundary. A cold complete prefix
         // first queries only its own dependencies, without speculative keys.
-        let history_ready = possible
+        let history_ready = candidate
             .objects
             .iter()
             .filter(|o| plan.full_history_groups.contains(&o.group_id))
             .all(|o| is_reused(o) || locations.contains_key(&o.key));
-        let checkpoint_pending = possible
+        let checkpoint_pending = candidate
             .objects
             .iter()
             .any(|o| plan.fallback_tokens.contains_key(&o.key) && !locations.contains_key(&o.key));
@@ -349,7 +455,7 @@ pub fn query_inventory<B: Backend>(
             && checkpoint_pending
             && batch.len() < limits.max_query_keys
         {
-            let source = possible
+            let source = candidate
                 .objects
                 .iter()
                 .find_map(|o| plan.fallback_tokens.get(&o.key).map(|entry| entry.layout));
@@ -359,7 +465,7 @@ pub fn query_inventory<B: Backend>(
                 .iter()
                 .copied()
                 .filter(|entry| {
-                    Some(entry.layout) == source && entry.num_tokens >= possible.num_tokens
+                    Some(entry.layout) == source && entry.num_tokens >= candidate.num_tokens
                 })
                 .min_by_key(|entry| (entry.num_tokens, entry.family))
                 .map(|entry| (entry.layout, entry.family));
@@ -373,7 +479,7 @@ pub fn query_inventory<B: Backend>(
                                 && !needed.contains(key.as_str())
                                 && plan.fallback_tokens.get(*key).is_some_and(|entry| {
                                     Some(entry.layout) == source
-                                        && entry.num_tokens < possible.num_tokens
+                                        && entry.num_tokens < candidate.num_tokens
                                 })
                         })
                         .take(limits.max_query_keys - batch.len())
@@ -390,6 +496,7 @@ pub fn query_inventory<B: Backend>(
         if rows.len() != batch.len() {
             return Err(Error("query result shape mismatch".into()));
         }
+        let mut required_missing = false;
         for (key, row) in batch.iter().zip(rows) {
             if let Some(replica) = row
                 .into_iter()
@@ -397,14 +504,27 @@ pub fn query_inventory<B: Backend>(
                 .min_by(|a, b| a.endpoint.cmp(&b.endpoint))
             {
                 locations.insert(key.clone(), replica);
-            } else if let Some(checkpoint) = plan.fallback_tokens.get(key) {
-                missed_checkpoints.push(checkpoint);
+            } else {
+                required_missing |= needed.contains(key.as_str());
+                if let Some(checkpoint) = plan.fallback_tokens.get(key) {
+                    missed_checkpoints.push(checkpoint);
+                }
             }
         }
         checked.extend(batch.iter().cloned());
-        let available = locations.keys().cloned().collect();
-        selected = (plan.resolve)(&available, reused)?;
+        // Positive rows do not change the optimistic boundary. Reusing it
+        // avoids rebuilding all rank dependencies after every RPC. A required
+        // miss invalidates it immediately; sparse State still searches lower.
+        if required_missing {
+            possible = None;
+        }
     }
+    // Revalidate once against current local pages as well as confirmed L3
+    // rows. Querying never pins local KV; eviction during I/O must not turn an
+    // optimistic plan into a published hit. This also recovers a shorter fully
+    // confirmed checkpoint if the query deadline expired between RPCs.
+    let available = locations.keys().cloned().collect();
+    let selected = (plan.resolve)(&available, reused)?;
     let Some(mut selected) = selected else {
         return Ok(None);
     };
@@ -431,6 +551,7 @@ pub fn query_inventory<B: Backend>(
 }
 
 /// Immutable layout context shared by metadata queries and CPU integration tests.
+#[derive(Clone)]
 pub struct LookupContext {
     /// Scheduler metadata; never held during backend calls.
     pub scheduler: Arc<parking_lot::Mutex<Scheduler>>,
@@ -449,12 +570,68 @@ pub struct LookupContext {
 }
 impl LookupContext {
     /// Build one ordered inventory and use the native recovery matcher on results.
+    /// Start from the largest complete checkpoint. Missing dependencies enter
+    /// the same sparse inventory lazily, retaining already queried rows.
     pub fn plan(
         &self,
         prompt: &super::wire::Prompt,
         weight_version: &str,
         prefix: &str,
         reused: &[ts_scheduler::PeerPageSlotView],
+    ) -> Result<LookupPlan, Error> {
+        let boundary = prompt.max_tokens.min(self.max_restore) / self.grain * self.grain;
+        if boundary <= 0 || self.layouts.is_empty() {
+            return Ok(Vec::<PrefixPlan>::new().into());
+        }
+        let metadata = self
+            .scheduler
+            .lock()
+            .storage_prefix_plan_from_hashes(
+                &prompt.tokens,
+                &prompt.prefix_hashes,
+                boundary,
+                1_048_576,
+            )
+            .map_err(|e| Error(e.to_string()))?;
+        let mut plan = self.plan_metadata(prompt, weight_version, prefix, reused, metadata)?;
+        let context = self.clone();
+        let prompt = prompt.clone();
+        let weight_version = weight_version.to_owned();
+        let prefix = prefix.to_owned();
+        let reused = reused.to_vec();
+        plan.recovery = Some(Arc::new(move || {
+            context.inventory(&prompt, &weight_version, &prefix, &reused)
+        }));
+        Ok(plan)
+    }
+
+    /// Enumerate sparse checkpoints only after the complete boundary misses.
+    pub fn inventory(
+        &self,
+        prompt: &super::wire::Prompt,
+        weight_version: &str,
+        prefix: &str,
+        reused: &[ts_scheduler::PeerPageSlotView],
+    ) -> Result<LookupPlan, Error> {
+        let boundary = prompt.max_tokens.min(self.max_restore) / self.grain * self.grain;
+        if boundary <= 0 || self.layouts.is_empty() {
+            return Ok(Vec::<PrefixPlan>::new().into());
+        }
+        let metadata = self
+            .scheduler
+            .lock()
+            .storage_query_objects_from_hashes(&prompt.tokens, &prompt.prefix_hashes, boundary)
+            .map_err(|e| Error(e.to_string()))?;
+        self.plan_metadata(prompt, weight_version, prefix, reused, metadata)
+    }
+
+    fn plan_metadata(
+        &self,
+        prompt: &super::wire::Prompt,
+        weight_version: &str,
+        prefix: &str,
+        reused: &[ts_scheduler::PeerPageSlotView],
+        mut metadata: ts_scheduler::StoragePrefixPlanView,
     ) -> Result<LookupPlan, Error> {
         let scheduler = &self.scheduler;
         let layouts = &self.layouts;
@@ -472,15 +649,18 @@ impl LookupContext {
         if boundary <= 0 || members == 0 {
             return Ok(Vec::<PrefixPlan>::new().into());
         }
-        let (mut metadata, state_groups, full_history_groups) = {
+        let (state_groups, full_history_groups) = {
             let scheduler = scheduler.lock();
-            let metadata = scheduler
-                .storage_query_objects_from_hashes(&prompt.tokens, &prompt.prefix_hashes, boundary)
-                .map_err(|e| Error(e.to_string()))?;
-            let state_groups: HashSet<_> = scheduler.state_cache_groups().into_iter().collect();
-            let full_history_groups: HashSet<_> =
-                scheduler.full_history_cache_groups().into_iter().collect();
-            (metadata, state_groups, full_history_groups)
+            (
+                scheduler
+                    .state_cache_groups()
+                    .into_iter()
+                    .collect::<HashSet<_>>(),
+                scheduler
+                    .full_history_cache_groups()
+                    .into_iter()
+                    .collect::<HashSet<_>>(),
+            )
         };
         // Bound physical expansion by the existing byte budget before making
         // one object per checkpoint and reader rank. Costs are optimistic over
@@ -620,11 +800,12 @@ impl LookupContext {
             bytes: u64,
         }
         struct Dependencies {
-            objects: Vec<Object>,
+            objects: Vec<Arc<Object>>,
             physical: Arc<PhysicalKeys>,
             slot: i32,
         }
-        let mut choices: HashMap<(u32, String, i32), Vec<Dependencies>> = HashMap::new();
+        let mut choices: Vec<Vec<Dependencies>> =
+            (0..metadata.objects.len()).map(|_| Vec::new()).collect();
         let mut physical_groups = HashMap::new();
         let boundaries: HashMap<_, _> = prompt
             .prefix_hashes
@@ -655,7 +836,11 @@ impl LookupContext {
             if metadata.objects.is_empty() {
                 continue;
             }
-            let mut per_key: HashMap<(u32, String, i32), Vec<Object>> = HashMap::new();
+            // Every source planner emits rank-major objects in metadata order.
+            // Group by that stable index rather than rehashing and cloning a
+            // logical key for every target rank.
+            let mut per_key: Vec<Vec<Arc<Object>>> =
+                (0..metadata.objects.len()).map(|_| Vec::new()).collect();
             for (index, object) in plan.objects.into_iter().enumerate() {
                 let dependency = &metadata.objects[index % metadata.objects.len()];
                 let logical = &dependency.key;
@@ -688,32 +873,21 @@ impl LookupContext {
                         },
                     );
                 }
-                per_key
-                    .entry((
-                        logical.group_id,
-                        logical.content_hash.clone(),
-                        logical.page_offset,
-                    ))
-                    .or_default()
-                    .push(object);
+                per_key[index % metadata.objects.len()].push(Arc::new(object));
             }
-            for object in &metadata.objects {
-                let key = (
-                    object.key.group_id,
-                    object.key.content_hash.clone(),
-                    object.key.page_offset,
-                );
-                if let Some(objects) = per_key.remove(&key) {
+            for (index, objects) in per_key.into_iter().enumerate() {
+                let group = metadata.objects[index].key.group_id;
+                if !objects.is_empty() {
                     let slot = objects[0].slot;
                     if objects
                         .iter()
-                        .any(|o| o.group_id != key.0 || o.slot != slot)
+                        .any(|o| o.group_id != group || o.slot != slot)
                     {
                         return Err(Error("logical dependency has inconsistent slots".into()));
                     }
                     // Shard aliases and packed sizes depend on group geometry,
                     // not on the checkpoint's content hash or page slot.
-                    let physical = match physical_groups.entry((variant, key.0)) {
+                    let physical = match physical_groups.entry((variant, group)) {
                         std::collections::hash_map::Entry::Occupied(entry) => {
                             Arc::clone(entry.get())
                         }
@@ -732,7 +906,7 @@ impl LookupContext {
                             Arc::clone(entry.insert(Arc::new(PhysicalKeys { indices, bytes })))
                         }
                     };
-                    choices.entry(key).or_default().push(Dependencies {
+                    choices[index].push(Dependencies {
                         objects,
                         physical,
                         slot,
@@ -740,43 +914,53 @@ impl LookupContext {
                 }
             }
         }
-        for logical in &metadata.objects {
-            let key = (
-                logical.key.group_id,
-                logical.key.content_hash.clone(),
-                logical.key.page_offset,
-            );
-            if let Some(variants) = choices.get(&key) {
-                for objects in variants {
-                    ordered.extend(objects.objects.iter().cloned());
-                }
+        for alternatives in &choices {
+            for dependency in alternatives {
+                ordered.extend(dependency.objects.iter().cloned());
             }
         }
+        let logical_indexes: HashMap<_, _> = metadata
+            .objects
+            .iter()
+            .enumerate()
+            .map(|(index, object)| {
+                (
+                    (
+                        object.key.group_id,
+                        object.key.content_hash.clone(),
+                        object.key.page_offset,
+                    ),
+                    index,
+                )
+            })
+            .collect();
         let prompt = prompt.clone();
         let resolver = scheduler.clone();
         Ok(LookupPlan {
+            recovery: None,
             max_tokens: boundary,
             objects: ordered,
             fallback_tokens,
             full_history_groups,
             resolve: Arc::new(move |available, reused| {
                 let reused: HashSet<_> = reused.iter().map(|p| (p.group_id, p.slot)).collect();
-                let variants = choices.values().next().map_or(0, Vec::len);
+                let variants = choices.first().map_or(0, Vec::len);
                 let mut best: Option<PrefixPlan> = None;
                 // A persistent checkpoint must be complete in one source layout.
                 // Hot Peer pages are the explicitly composed, independent prefix.
                 for variant in 0..variants {
-                    let mut chosen = HashMap::new();
+                    let mut chosen = vec![None; choices.len()];
                     let mut hits = Vec::new();
                     let mut costs = Vec::new();
-                    for (logical, alternatives) in &choices {
+                    for (index, alternatives) in choices.iter().enumerate() {
+                        let logical = &metadata.objects[index].key;
                         let Some(dependencies) = alternatives.get(variant) else {
                             continue;
                         };
                         let objects = &dependencies.objects;
                         // The native hot-prefix page list contains KV only, never State.
                         let reused = dependencies.slot >= 0
-                            && reused.contains(&(logical.0, dependencies.slot));
+                            && reused.contains(&(logical.group_id, dependencies.slot));
                         if reused
                             || dependencies
                                 .physical
@@ -789,12 +973,8 @@ impl LookupContext {
                             } else {
                                 dependencies.physical.bytes
                             });
-                            chosen.insert((logical.0, logical.1.as_str(), logical.2), objects);
-                            hits.push(ts_scheduler::StorageKeyView {
-                                group_id: logical.0,
-                                content_hash: logical.1.clone(),
-                                page_offset: logical.2,
-                            });
+                            chosen[index] = Some(objects);
+                            hits.push(logical.clone());
                         }
                     }
                     let matched = resolver
@@ -815,15 +995,17 @@ impl LookupContext {
                     for dependency in matched.objects {
                         let key = (
                             dependency.key.group_id,
-                            dependency.key.content_hash.as_str(),
+                            dependency.key.content_hash.clone(),
                             dependency.key.page_offset,
                         );
-                        let Some(sources) = chosen.get(&key) else {
+                        let Some(sources) =
+                            logical_indexes.get(&key).and_then(|&index| chosen[index])
+                        else {
                             return Err(Error(
                                 "native match requires an unavailable dependency".into(),
                             ));
                         };
-                        objects.extend(sources.iter().cloned());
+                        objects.extend(sources.iter().map(|object| object.as_ref().clone()));
                     }
                     best = Some(PrefixPlan {
                         num_tokens: matched.max_tokens,
@@ -1020,24 +1202,28 @@ impl Hit {
         mut self,
         destinations: &[ts_scheduler::PeerPageSlotView],
     ) -> Result<Self, Error> {
+        let available: HashSet<_> = self
+            .plan
+            .objects
+            .iter()
+            .map(|object| (object.rank, object.group_id, object.slot))
+            .collect();
         for destination in destinations {
             for rank in 0..self.plan.members {
-                if !self.plan.objects.iter().any(|object| {
-                    object.rank == rank
-                        && object.group_id == destination.group_id
-                        && object.slot == destination.slot
-                }) {
+                if !available.contains(&(rank, destination.group_id, destination.slot)) {
                     return Err(Error(
                         "admitted destination missing from storage plan".into(),
                     ));
                 }
             }
         }
-        self.plan.objects.retain(|object| {
-            destinations
-                .iter()
-                .any(|page| page.group_id == object.group_id && page.slot == object.slot)
-        });
+        let needed: HashSet<_> = destinations
+            .iter()
+            .map(|page| (page.group_id, page.slot))
+            .collect();
+        self.plan
+            .objects
+            .retain(|object| needed.contains(&(object.group_id, object.slot)));
         if self.plan.objects.is_empty() {
             return Err(Error("empty storage preparation".into()));
         }
@@ -1092,10 +1278,9 @@ pub fn query<B: Backend>(
     limits: Limits,
 ) -> Result<Option<Hit>, Error> {
     if limits.max_query_keys == 0
-        || limits.max_query_keys > 1024
+        || limits.max_query_keys > 8192
         || limits.max_candidates == 0
         || limits.max_prepare_bytes == 0
-        || limits.max_source_batch_bytes == 0
         || limits.max_source_batch_bytes > (1 << 31)
         || limits.max_source_batches == 0
         || candidates.len() > limits.max_candidates
@@ -1201,26 +1386,30 @@ pub struct PreparedPrefix<P: PreparedSource> {
     credit: Credit,
 }
 
-/// Stage a queried hit. Errors unwind all earlier source batches. The caller
-/// must discard stale hits and reacquire on a later attempt, not publish them.
-pub fn prepare<B: Backend>(
-    backend: &B,
-    hit: Hit,
-    limits: Limits,
-    budget: &SourceBudget,
-) -> Result<Option<PreparedPrefix<B::Prepared>>, Error> {
-    let Some(credit) = budget.reserve(hit.bytes) else {
-        return Ok(None);
+type PrepareJob = (String, Vec<String>, Vec<u64>, Vec<[u64; 2]>);
+
+fn prepare_jobs(unique: Vec<(String, Replica)>, limits: Limits) -> Result<Vec<PrepareJob>, Error> {
+    // A source object is indivisible in the provider RPC. Adapt an omitted
+    // batch size to the largest object, rather than rejecting a TP1 State
+    // whose packed object is larger than the nominal batch. Explicit caps
+    // remain hard limits; the native RPC and provider arena still bound it.
+    let max_source_batch_bytes = if limits.max_source_batch_bytes == 0 {
+        unique
+            .iter()
+            .map(|(_, replica)| replica.bytes)
+            .max()
+            .unwrap_or(0)
+            .max(128 * 1024 * 1024)
+    } else {
+        limits.max_source_batch_bytes
     };
-    if hit.bytes > limits.max_prepare_bytes
-        || limits.max_source_batch_bytes == 0
-        || limits.max_source_batch_bytes > (1 << 31)
-        || limits.max_source_batches == 0
-    {
-        return Err(Error("invalid preparation limits".into()));
+    if max_source_batch_bytes > 1 << 31 {
+        return Err(Error(
+            "source object exceeds native prepare capacity".into(),
+        ));
     }
     let mut by_owner: BTreeMap<String, Vec<(String, Replica)>> = BTreeMap::new();
-    for (key, replica) in hit.unique {
+    for (key, replica) in unique {
         by_owner
             .entry(replica.endpoint.clone())
             .or_default()
@@ -1234,10 +1423,10 @@ pub fn prepare<B: Backend>(
         let mut total = 0u64;
         for (key, replica) in objects {
             let bytes = replica.bytes;
-            if bytes > limits.max_source_batch_bytes {
+            if bytes > max_source_batch_bytes {
                 return Err(Error("object exceeds source batch capacity".into()));
             }
-            if keys.len() == 1024 || total > limits.max_source_batch_bytes - bytes {
+            if keys.len() == 1024 || total > max_source_batch_bytes - bytes {
                 jobs.push((
                     endpoint.clone(),
                     std::mem::take(&mut keys),
@@ -1258,6 +1447,27 @@ pub fn prepare<B: Backend>(
     if jobs.len() > limits.max_source_batches {
         return Err(Error("source batch budget exceeded".into()));
     }
+    Ok(jobs)
+}
+
+/// Stage a queried hit. Errors unwind all earlier source batches. The caller
+/// must discard stale hits and reacquire on a later attempt, not publish them.
+pub fn prepare<B: Backend>(
+    backend: &B,
+    hit: Hit,
+    limits: Limits,
+    budget: &SourceBudget,
+) -> Result<Option<PreparedPrefix<B::Prepared>>, Error> {
+    let Some(credit) = budget.reserve(hit.bytes) else {
+        return Ok(None);
+    };
+    if hit.bytes > limits.max_prepare_bytes
+        || limits.max_source_batch_bytes > (1 << 31)
+        || limits.max_source_batches == 0
+    {
+        return Err(Error("invalid preparation limits".into()));
+    }
+    let jobs = prepare_jobs(hit.unique, limits)?;
     let mut batches = Vec::new();
     for (endpoint, keys, sizes, generations) in jobs {
         let source = backend.prepare(&endpoint, &keys, &sizes, &generations)?;
@@ -1564,6 +1774,85 @@ mod tests {
     fn prepared(store: &Store, budget: &SourceBudget, members: usize) -> PreparedPrefix<Prepared> {
         let hit = query(store, &[plan(members)], LIMITS).unwrap().unwrap();
         prepare(store, hit, LIMITS, budget).unwrap().unwrap()
+    }
+
+    #[test]
+    fn automatic_prepare_batch_fits_one_large_object_and_honors_explicit_caps() {
+        let objects = vec![
+            (
+                "state".into(),
+                Replica {
+                    endpoint: "source".into(),
+                    bytes: 203 * 1024 * 1024,
+                    generation: [1, 1],
+                },
+            ),
+            (
+                "kv".into(),
+                Replica {
+                    endpoint: "source".into(),
+                    bytes: 1024 * 1024,
+                    generation: [1, 1],
+                },
+            ),
+        ];
+        let automatic = Limits {
+            max_source_batch_bytes: 0,
+            max_source_batches: usize::MAX,
+            ..LIMITS
+        };
+        let jobs = prepare_jobs(objects.clone(), automatic).unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].2, vec![203 * 1024 * 1024]);
+        assert!(prepare_jobs(
+            objects.clone(),
+            Limits {
+                max_source_batch_bytes: 128 * 1024 * 1024,
+                ..automatic
+            }
+        )
+        .is_err());
+        assert_eq!(
+            prepare_jobs(
+                objects.clone(),
+                Limits {
+                    max_source_batch_bytes: 256 * 1024 * 1024,
+                    ..automatic
+                }
+            )
+            .unwrap()
+            .len(),
+            1
+        );
+        assert!(prepare_jobs(
+            objects,
+            Limits {
+                max_source_batches: 1,
+                ..automatic
+            }
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn admitted_pages_keep_every_rank_and_drop_unneeded_sources() {
+        let backend = store();
+        let hit = query(&backend, &[plan(2)], LIMITS).unwrap().unwrap();
+        let destination = ts_scheduler::PeerPageSlotView {
+            group_id: 0,
+            slot: 0,
+        };
+        let hit = hit.restrict_to(&[destination]).unwrap();
+        assert_eq!(hit.bytes(), 16);
+        assert_eq!(hit.plan.objects.len(), 2);
+        assert!(hit.plan.objects.iter().all(|object| object.group_id == 0));
+        let hit = query(&backend, &[plan(2)], LIMITS).unwrap().unwrap();
+        assert!(hit
+            .restrict_to(&[ts_scheduler::PeerPageSlotView {
+                group_id: 9,
+                slot: 0
+            }])
+            .is_err());
     }
 
     #[test]

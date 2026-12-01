@@ -72,12 +72,15 @@ class DirectSourceSettings:
             "query_timeout_ms": 500,
             "query_workers": 2,
             "record_lifetime_ms": 15000,
-            "max_query_keys": 1024,
+            "max_query_keys": 8192,
             "max_candidates": 8,
-            "max_prepare_bytes": 512 * 1024**2,
-            "max_source_batch_bytes": 128 * 1024**2,
-            "max_source_batches": 8,
-            "source_budget_bytes": 512 * 1024**2,
+            # Providers bound their real registered arenas. A whole prefix is
+            # not a transfer batch; optional reader quotas must not silently
+            # limit the model's reusable context.
+            "max_prepare_bytes": None,
+            "max_source_batch_bytes": None,
+            "max_source_batches": None,
+            "source_budget_bytes": None,
             "max_records": 4,
             "min_fetch_tokens": 4096,
             "max_restore_tokens": max_model_len - 1,
@@ -118,15 +121,33 @@ class DirectSourceSettings:
             ):
                 raise ValueError(f"Direct L3 {name} must be a nonempty string")
         for name in numbers:
+            if (
+                name
+                in {
+                    "max_prepare_bytes",
+                    "source_budget_bytes",
+                    "max_source_batches",
+                    "max_source_batch_bytes",
+                }
+                and values[name] is None
+            ):
+                continue
             if type(values[name]) is not int or not 0 < values[name] <= 2**63 - 1:
                 raise ValueError(f"Direct L3 {name} must be a positive int64")
         if values["query_workers"] > 128:
             raise ValueError("Direct L3 query_workers cannot exceed 128")
-        if values["max_query_keys"] > 1024 or values["rpc_timeout_ms"] > 10000:
+        if values["max_query_keys"] > 8192 or values["rpc_timeout_ms"] > 10000:
             raise ValueError("Direct L3 exceeds native RPC key/timeout limits")
-        if values["max_source_batch_bytes"] > 2**31:
+        if (
+            values["max_source_batch_bytes"] is not None
+            and values["max_source_batch_bytes"] > 2**31
+        ):
             raise ValueError("Direct L3 prepare batches cannot exceed 2 GiB")
-        if values["max_prepare_bytes"] > values["source_budget_bytes"]:
+        if (
+            values["max_prepare_bytes"] is not None
+            and values["source_budget_bytes"] is not None
+            and values["max_prepare_bytes"] > values["source_budget_bytes"]
+        ):
             raise ValueError("Direct L3 per-request bytes exceed its worker budget")
         if values["max_candidates"] > 1024 or values["max_records"] > 1024:
             raise ValueError(

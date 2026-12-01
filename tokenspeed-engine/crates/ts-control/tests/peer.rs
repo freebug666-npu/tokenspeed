@@ -257,7 +257,7 @@ result = ts.Scheduler(cfg)
             max_restore: 102_400,
             limits,
         };
-        let plan = context.plan(&prompt, "v1", "test", &[]).unwrap();
+        let plan = context.inventory(&prompt, "v1", "test", &[]).unwrap();
         assert!(plan
             .objects
             .iter()
@@ -329,7 +329,7 @@ result = ts.Scheduler(cfg)
         );
 
         // A cold full hit should not query speculative lower State checkpoints.
-        let complete_plan = context.plan(&prompt, "v1", "test", &[]).unwrap();
+        let complete_plan = context.inventory(&prompt, "v1", "test", &[]).unwrap();
         let mut complete = QueryOnly {
             keys: backend.keys,
             calls: AtomicUsize::new(0),
@@ -362,7 +362,7 @@ result = ts.Scheduler(cfg)
         );
 
         // A representative hit never substitutes for another owner's missing State.
-        let partial_plan = context.plan(&prompt, "v1", "test", &[]).unwrap();
+        let partial_plan = context.inventory(&prompt, "v1", "test", &[]).unwrap();
         let missing = partial_plan
             .objects
             .iter()
@@ -393,7 +393,7 @@ result = ts.Scheduler(cfg)
         assert_eq!(hit.bytes(), (128 + 8 * num_state_groups) as u64 * 16);
 
         // Local KV pages cover their actual slots, never every page offset zero.
-        let hot_plan = context.plan(&prompt, "v1", "test", &[]).unwrap();
+        let hot_plan = context.inventory(&prompt, "v1", "test", &[]).unwrap();
         let hot = QueryOnly {
             keys: hot_plan
                 .objects
@@ -421,7 +421,7 @@ result = ts.Scheduler(cfg)
 
         // A dense group must not cause repeated probes of the wrong State group.
         if num_state_groups > 1 {
-            let dense_plan = context.plan(&prompt, "v1", "test", &[]).unwrap();
+            let dense_plan = context.inventory(&prompt, "v1", "test", &[]).unwrap();
             let dense = QueryOnly {
                 keys: dense_plan
                     .objects
@@ -451,7 +451,7 @@ result = ts.Scheduler(cfg)
         }
 
         // Follow the missing physical owner, even if all other owners are dense.
-        let owner_plan = context.plan(&prompt, "v1", "test", &[]).unwrap();
+        let owner_plan = context.inventory(&prompt, "v1", "test", &[]).unwrap();
         let owner = QueryOnly {
             keys: owner_plan
                 .objects
@@ -489,7 +489,7 @@ result = ts.Scheduler(cfg)
             ..context
         };
         for (reused, expected) in [(&[][..], 8192), (reused.as_slice(), 16384)] {
-            let plan = bounded.plan(&prompt, "v1", "test", reused).unwrap();
+            let plan = bounded.inventory(&prompt, "v1", "test", reused).unwrap();
             assert_eq!(
                 plan.fallback_tokens.values().map(|p| p.num_tokens).max(),
                 Some(expected)
@@ -517,7 +517,7 @@ result = ts.Scheduler(cfg)
             max_tokens: 1_024_000,
         };
         bounded.max_restore = long.max_tokens;
-        let plan = bounded.plan(&long, "v1", "test", &[]).unwrap();
+        let plan = bounded.inventory(&long, "v1", "test", &[]).unwrap();
         assert_eq!(
             plan.fallback_tokens.values().map(|p| p.num_tokens).max(),
             Some(8192)

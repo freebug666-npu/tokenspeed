@@ -20,6 +20,19 @@ context explicitly from bootstrap. These bounds belong to the cache geometry
 and model configuration, not process-global state.
 Direct L3 queries follow the request and model context without an additional
 fixed token cap. RPC key counts and prepared bytes bound each batch independently.
+Metadata RPCs allow up to 8192 keys. The first history probe stays at most
+1024 keys to stop cold misses early. Older native adapters advertise no larger
+capability and are automatically called in their original 1024-key batches;
+this does not alter source-buffer prepare limits or read protection.
+An omitted per-request byte ceiling, aggregate source quota, or source-batch
+count adds no fixed whole-prefix limit. Model context and ordinary destination
+admission still bound the logical restore. Source providers enforce their
+registered staging capacity; per-batch sizes and the broker record count bound
+work in flight. An omitted prepare batch size starts at 128 MiB and grows
+only to fit one indivisible packed source object, within the native 2 GiB
+RPC limit. Explicit batch caps are never raised. Explicit byte quotas remain available and are never raised
+automatically. Unknown DMA retirement retains its source accounting and freezes
+reader admission through the existing recovery protocol.
 Before expanding objects across ranks, the native matcher uses optimistic source
 byte costs to bound the feasible prefix. Confirmed Peer pages cost no L3 bytes in
 this calculation. Actual key presence and source-layout costs still determine
@@ -38,6 +51,9 @@ Unique physical dependencies and their byte costs are computed once per query,
 and reused during native prefix matching. Required keys retain inventory indexes;
 selecting a batch does not scan unrelated checkpoints. Sliding windows are
 validated at each selected checkpoint.
+An optimistic dependency plan is reused across successful metadata batches.
+A required miss invalidates it immediately; a final native match rechecks current
+local pages and all confirmed physical owners before returning any hit.
 Once a complete hit reaches the inventory's logical bound, matching stops.
 A cold full hit first queries only its own dependencies. Peer KV pages are
 indexed once per match rather than scanned for every persistent object.

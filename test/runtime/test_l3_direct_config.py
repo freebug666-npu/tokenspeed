@@ -180,13 +180,18 @@ def test_omitted_deadlines_use_defaults_and_explicit_values_override():
 
 
 def test_default_source_budget_accepts_a_large_complete_checkpoint():
-    # Full history plus all TP State shards can exceed 256 MiB even at 8K.
-    cap = 300 * 1024**2
+    # Whole prefixes are not transfer batches. Long history and all State
+    # shards must not inherit an unrelated fixed staging allowance.
+    cap = 2 * 1024**3
     values = json.loads(resolve({"max_prepare_bytes": cap}, settings()).config)
     assert values["max_prepare_bytes"] == cap
-    assert values["source_budget_bytes"] >= cap
+    assert values["source_budget_bytes"] is None
     defaults = json.loads(resolve({}, settings()).config)
-    assert defaults["max_prepare_bytes"] >= cap
+    assert defaults["max_prepare_bytes"] is None
+    assert defaults["source_budget_bytes"] is None
+    assert defaults["max_source_batches"] is None
+    assert defaults["max_source_batch_bytes"] is None
+    assert defaults["max_records"] == 4
     # A deliberately smaller explicit worker budget must still be enforced.
     with pytest.raises(ValueError, match="worker budget"):
         resolve(
@@ -195,12 +200,32 @@ def test_default_source_budget_accepts_a_large_complete_checkpoint():
         )
 
 
+def test_large_explicit_prefix_budget_does_not_require_repeating_worker_budget():
+    cap = 12 * 1024**3
+    values = json.loads(resolve({"max_prepare_bytes": cap}, settings()).config)
+    assert values["max_prepare_bytes"] == cap
+    assert values["source_budget_bytes"] is None
+    values = json.loads(resolve({"source_budget_bytes": cap}, settings()).config)
+    assert values["source_budget_bytes"] == cap
+    assert values["max_prepare_bytes"] is None
+
+
+@pytest.mark.parametrize(
+    "key", ["max_prepare_bytes", "source_budget_bytes", "max_source_batches"]
+)
+def test_optional_source_limits_allow_unset_but_reject_zero_or_invalid_types(key):
+    assert json.loads(resolve({key: None}, settings()).config)[key] is None
+    for invalid in [0, -1, True, "unlimited"]:
+        with pytest.raises(ValueError):
+            resolve({key: invalid}, settings())
+
+
 @pytest.mark.parametrize(
     "key,value",
     [
         ("port", 17005),
         ("port", 65530),
-        ("max_query_keys", 1025),
+        ("max_query_keys", 8193),
         ("rpc_timeout_ms", 10001),
         ("max_source_batch_bytes", 2**31 + 1),
         ("source_budget_bytes", 512),
