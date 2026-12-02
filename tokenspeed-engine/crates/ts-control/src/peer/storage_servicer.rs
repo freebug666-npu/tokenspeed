@@ -274,6 +274,7 @@ impl<B: Backend> Shared<B> {
                 })
                 .is_err()
             {
+                tracing::warn!(lease_id=lease.id, active=self.active.load(Ordering::Acquire), limit=settings.max_records, "L3 preparation credits unavailable");
                 return Some(answer(&settings, lease, PeerAnswerKind::Pin, 0, false).1);
             }
             slot.credit = Some(ReadCredit(self.active.clone()));
@@ -732,6 +733,7 @@ fn handle<B: Backend>(
         }
         Request::Pin { lease } => {
             let Some(mut record) = records.remove(&lease) else {
+                tracing::warn!(lease_id=lease.id, "L3 preparation has no query record");
                 return answer(settings, lease, PeerAnswerKind::Pin, 0, false);
             };
             if matches!(record.state, State::Reading(_)) && record.destinations != destinations {
@@ -749,16 +751,24 @@ fn handle<B: Backend>(
                 .and_then(|ready| ready.begin_read()),
                 State::Reading(reading) => Ok(reading),
             };
-            let Ok(reading) = reading else {
-                return answer(settings, lease, PeerAnswerKind::Pin, 0, false);
+            let reading = match reading {
+                Ok(reading) => reading,
+                Err(error) => {
+                    tracing::warn!(lease_id=lease.id, %error, "L3 source preparation failed");
+                    return answer(settings, lease, PeerAnswerKind::Pin, 0, false);
+                }
             };
             let ranks = (0..settings.members)
                 .map(|rank| reading.objects(rank))
                 .collect::<Result<Vec<_>, _>>();
-            let Ok(ranks) = ranks else {
-                // A duplicate PIN may mean the reader already started. Do not
-                // manufacture retirement on malformed descriptors; keep TTL.
-                return answer(settings, lease, PeerAnswerKind::Pin, 0, false);
+            let ranks = match ranks {
+                Ok(ranks) => ranks,
+                Err(error) => {
+                    // A duplicate PIN may mean the reader already started. Do
+                    // not manufacture retirement on malformed descriptors.
+                    tracing::warn!(lease_id=lease.id, %error, "L3 prepared rank descriptors unavailable");
+                    return answer(settings, lease, PeerAnswerKind::Pin, 0, false);
+                }
             };
             record.state = State::Reading(reading);
             record.destinations = destinations;

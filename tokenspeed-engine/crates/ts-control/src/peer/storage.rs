@@ -981,6 +981,23 @@ impl LookupContext {
             object: Object,
             key_group: u32,
             key_rank: i64,
+            suffixes: HashMap<i32, String>,
+        }
+        impl Template {
+            fn key(&self, prefix: &str, hash: &str, offset: i32) -> String {
+                let Some(suffix) = self.suffixes.get(&offset) else {
+                    // Native matching can also describe a local dependency;
+                    // an ordinal outside the queried inventory keeps exactly
+                    // the ordinary key format.
+                    return object_key(prefix, hash, self.key_group, offset, self.key_rank);
+                };
+                let mut key = String::with_capacity(prefix.len() + hash.len() + suffix.len() + 1);
+                key.push_str(prefix);
+                key.push('_');
+                key.push_str(hash);
+                key.push_str(suffix);
+                key
+            }
         }
         struct SourceLayout {
             prefix: String,
@@ -1041,6 +1058,7 @@ impl LookupContext {
                 templates.push(Template {
                     key_group: object.group_id,
                     key_rank,
+                    suffixes: HashMap::new(),
                     object,
                 });
             }
@@ -1075,9 +1093,26 @@ impl LookupContext {
                         object,
                         key_group,
                         key_rank: 0,
+                        suffixes: HashMap::new(),
                     });
                 }
                 sources.push(SourceLayout::new(source_prefix, templates));
+            }
+        }
+        // Namespace, ownership and page ordinal are constant across content
+        // hashes. Format that suffix once for each actual layout/ordinal,
+        // instead of repeating integer formatting for every candidate page.
+        let mut offsets = HashMap::<u32, HashSet<i32>>::new();
+        for object in &metadata.objects {
+            offsets.entry(object.key.group_id).or_default().insert(object.key.page_offset);
+        }
+        for source in &mut sources {
+            for (&group, templates) in &mut source.groups {
+                for template in templates {
+                    template.suffixes = offsets[&group].iter().map(|&offset| {
+                        (offset, format!("|g{}|o{offset}|r{}|c0", template.key_group, template.key_rank))
+                    }).collect();
+                }
             }
         }
         struct Dependencies {
@@ -1128,8 +1163,8 @@ impl LookupContext {
                             template.key_rank,
                         );
                         let index = *object_indices.entry(identity).or_insert_with(|| {
-                            let (prefix, hash, group, offset, rank) = identity;
-                            let key = object_key(prefix, hash, group, offset, rank);
+                            let (prefix, hash, _, offset, _) = identity;
+                            let key = template.key(prefix, hash, offset);
                             let index = request.objects.len() as u32;
                             request.objects.push(offload::PrefixObject {
                                 key: key.clone(),
@@ -1277,12 +1312,10 @@ impl LookupContext {
                             continue;
                         }
                         for template in &source.groups[&dependency.key.group_id] {
-                            let key = object_key(
+                            let key = template.key(
                                 &source.prefix,
                                 &dependency.key.content_hash,
-                                template.key_group,
                                 dependency.key.page_offset,
-                                template.key_rank,
                             );
                             if !available(&key) {
                                 return Err(Error(

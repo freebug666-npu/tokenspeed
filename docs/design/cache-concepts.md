@@ -3629,6 +3629,11 @@ Inventory export and native matching report lock wait separately from their
 total duration. SDK encoding, adapter work and decoding have separate phase
 records. The same operations appear as host spans in the existing profiler.
 This lets full-query latency be compared with Master RPC latency under traffic.
+Source preparation failures report the same lease identifier and distinguish
+missing query records, exhausted preparation credits and backend errors; a
+metadata hit alone does not establish that a restore succeeded.
+Physical inventories reuse the formatted group, rank and page-ordinal suffix
+within each source layout; every candidate keeps its exact existing object key.
 
 For a diagnostic replay, setting `TOKENSPEED_PREFIX_CACHE_DIAGNOSTICS` emits
 one `PrefixCacheDiagnostic` line per successful first admission. The snapshot
