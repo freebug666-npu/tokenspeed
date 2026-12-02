@@ -265,7 +265,7 @@ impl StoredLayout {
             for (object, key) in metadata.objects.iter().zip(&physical_keys) {
                 let (_, bytes, slices) = &routes[&object.key.group_id];
                 objects.push(Object {
-                    key: key.clone(),
+                    key: key.clone().into(),
                     rank,
                     group_id: object.key.group_id,
                     slot: object.slot,

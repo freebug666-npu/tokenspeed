@@ -45,7 +45,7 @@ pub fn query<E: std::fmt::Display>(
             }
             let keys = indices
                 .iter()
-                .map(|&i| request.objects[i].key.clone())
+                .map(|&i| request.objects[i].key.to_string())
                 .collect::<Vec<_>>();
             let rows = network(&keys).map_err(|e| e.to_string())?;
             if rows.len() != indices.len() {

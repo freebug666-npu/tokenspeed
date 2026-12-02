@@ -3621,8 +3621,19 @@ boundaries with an unavailable required State before computing the Full and
 window recovery ranges. Later requests check the live cache again.
 
 The Mooncake SDK can exchange the combined prefix request and response with
-TokenSpeed through a versioned binary entry point. The JSON entry points remain
-available on older SDKs and the Master uses the same RPC and lease checks.
+TokenSpeed through versioned binary entry points. The compact counterpart RPC
+shares namespace, content-hash and layout-suffix dictionaries; object and
+checkpoint dependencies retain their original indices. It renders the exact
+existing stored names only when they are inspected. Literal binary and JSON
+entry points remain available for older SDKs. Every path uses the same Master
+matching, source-liveness and read-protection algorithm.
+
+A direct landing may reuse the reader's complete local prefix and explicitly
+owned Peer pages. Incidental per-group Device/Host hits above that prefix are
+not protected foreign sources: the query must confirm their L3 objects too,
+and the resulting plan must cover every destination ordinary admission may
+request. This avoids offering a checkpoint whose partial local KV or State
+was silently omitted from its source plan.
 
 Direct L3 lookup phases carry the reader lease and token bound in the log.
 Inventory export and native matching report lock wait separately from their

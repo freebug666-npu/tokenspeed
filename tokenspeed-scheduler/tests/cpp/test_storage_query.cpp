@@ -1015,3 +1015,68 @@ INSTANTIATE_TEST_SUITE_P(FullStateAndWindow, StorageWarmLifetimeTest,
 
 }  // namespace
 }  // namespace tokenspeed::test
+
+namespace tokenspeed::test {
+TEST(StorageDirectPrefixTest, PartialHostKvCannotReplaceAnUnpinnedForeignSource) {
+    QueryCache cache(16, FullAndStates(16, 16, 1), 64);
+    QueryPrompt prompt(128, 16);
+    const auto prefix = prompt.Prefix(128, false);
+    const auto complete = cache.coordinator.Storage().SharedPrefixObjects(prefix, 256);
+    std::vector<CacheKey> hits, partial;
+    for (const auto& object : complete.objects) {
+        hits.push_back(object.key);
+        if (object.key.group_id == 0 && object.slot < 4) partial.push_back(object.key);
+    }
+    cache.Warm(partial);
+    const auto local = cache.coordinator.Prober().ProbePromptPrefix(prefix);
+    ASSERT_EQ(std::max(local.device.num_common_tokens, local.host.num_common_tokens), 0);
+    const auto inventory = cache.coordinator.Storage().PrefixQueryInventory(prefix);
+    EXPECT_EQ(std::ranges::count_if(inventory.first.objects, [](const auto& o) { return o.key.group_id == 0; }), 8);
+    const std::vector<std::uint64_t> sizes(hits.size(), 1024);
+    const auto matched = cache.coordinator.Storage().ResumablePrefixObjects(prefix, hits, sizes, 1ULL << 30);
+    ASSERT_EQ(matched.max_tokens, 128);
+    EXPECT_EQ(std::ranges::count_if(matched.objects, [](const auto& o) { return o.key.group_id == 0; }), 8)
+        << "direct admission can request every suffix page; incidental Host keys hold no source lease";
+}
+}  // namespace tokenspeed::test
+
+namespace tokenspeed::test {
+TEST(StorageDirectPrefixTest, IncidentalHostStateStillNeedsAProtectedForeignSource) {
+    QueryCache cache(16, FullAndStates(16, 16, 1), 64);
+    QueryPrompt prompt(128, 16);
+    const auto prefix = prompt.Prefix(128, false);
+    const auto complete = cache.coordinator.Storage().SharedPrefixObjects(prefix, 256);
+    std::vector<CacheKey> full, state;
+    for (const auto& object : complete.objects) (object.key.group_id == 0 ? full : state).push_back(object.key);
+    cache.Warm(state);
+    const auto local = cache.coordinator.Prober().ProbePromptPrefix(prefix);
+    ASSERT_EQ(std::max(local.device.num_common_tokens, local.host.num_common_tokens), 0);
+    const auto inventory = cache.coordinator.Storage().PrefixQueryInventory(prefix);
+    ASSERT_FALSE(inventory.second.empty());
+    EXPECT_TRUE(std::ranges::any_of(inventory.second.front().object_indices,
+                                    [&](auto index) { return inventory.first.objects[index].key.group_id == 1; }));
+    const std::vector<std::uint64_t> sizes(full.size(), 1024);
+    EXPECT_EQ(cache.coordinator.Storage().ResumablePrefixObjects(prefix, full, sizes, 1ULL << 30).max_tokens, 0);
+}
+}  // namespace tokenspeed::test
+
+namespace tokenspeed::test {
+TEST(StorageDirectPrefixTest, CompleteLocalPrefixRemainsReusableWithoutDuplicateL3Sources) {
+    QueryCache cache(16, FullAndStates(16, 16, 1), 64);
+    QueryPrompt prompt(128, 16);
+    const auto prefix = prompt.Prefix(128, false);
+    const auto local_prefix = prompt.Prefix(64, false);
+    cache.Warm(cache.coordinator.Storage().SharedPrefixKeys(local_prefix, 256).keys);
+    ASSERT_EQ(cache.coordinator.Prober().ProbePromptPrefix(prefix).host.num_common_tokens, 64);
+    const auto inventory = cache.coordinator.Storage().PrefixQueryInventory(prefix);
+    EXPECT_EQ(std::ranges::count_if(inventory.first.objects, [](const auto& o) { return o.key.group_id == 0; }), 4);
+    const auto complete = cache.coordinator.Storage().SharedPrefixObjects(prefix, 256);
+    std::vector<CacheKey> hits;
+    for (const auto& object : complete.objects)
+        if (object.key.group_id != 0 || object.slot >= 4) hits.push_back(object.key);
+    const std::vector<std::uint64_t> sizes(hits.size(), 1024);
+    const auto matched = cache.coordinator.Storage().ResumablePrefixObjects(prefix, hits, sizes, 1ULL << 30);
+    EXPECT_EQ(matched.max_tokens, 128);
+    EXPECT_EQ(std::ranges::count_if(matched.objects, [](const auto& o) { return o.key.group_id == 0; }), 4);
+}
+}  // namespace tokenspeed::test

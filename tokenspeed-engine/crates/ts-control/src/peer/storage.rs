@@ -51,7 +51,7 @@ impl From<offload::Error> for Error {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Object {
     /// Persistent object key, including namespace and shard identity.
-    pub key: String,
+    pub key: offload::PrefixKey,
     /// Reader member owning this destination shard.
     pub rank: usize,
     /// Cache group index.
@@ -153,7 +153,7 @@ impl PrefixPlan {
                     .block_bytes(key.group_id)
                     .map_err(|e| Error(e.to_string()))? as u64;
                 objects.push(Object {
-                    key: key_string,
+                    key: key_string.into(),
                     rank,
                     group_id: key.group_id,
                     slot: object.slot,
@@ -205,7 +205,7 @@ impl History {
                         continue;
                     }
                     if page.objects.iter().any(|object| {
-                        known.get(&object.key).is_some_and(|rows| {
+                        known.get(object.key.as_str()).is_some_and(|rows| {
                             !rows
                                 .iter()
                                 .any(|row| row.bytes == object.bytes && !row.endpoint.is_empty())
@@ -221,9 +221,18 @@ impl History {
     }
 }
 
+type IndexedResolver = dyn Fn(
+        &dyn Fn(usize) -> bool,
+        &[ts_scheduler::PeerPageSlotView],
+    ) -> Result<Option<PrefixPlan>, Error>
+    + Send
+    + Sync;
+
 /// One linear object inventory and the native matcher's interpretation of hits.
 pub struct LookupPlan {
     request: Option<offload::PrefixQuery>,
+    indexed_slots: Vec<(u32, i32)>,
+    indexed_resolve: Option<Arc<IndexedResolver>>,
     /// Build the sparse inventory only when the complete boundary is unavailable.
     pub recovery: Option<Arc<dyn Fn(&QueryRows) -> Result<LookupPlan, Error> + Send + Sync>>,
     history: Option<Arc<History>>,
@@ -258,7 +267,7 @@ impl From<Vec<PrefixPlan>> for LookupPlan {
                     .entry((object.group_id, object.rank))
                     .or_insert(next);
                 fallback_tokens
-                    .entry(object.key.clone())
+                    .entry(object.key.to_string())
                     .and_modify(|bound| {
                         bound.num_tokens = bound.num_tokens.min(candidate.num_tokens)
                     })
@@ -271,6 +280,8 @@ impl From<Vec<PrefixPlan>> for LookupPlan {
         }
         Self {
             request: None,
+            indexed_slots: Vec::new(),
+            indexed_resolve: None,
             recovery: None,
             history: None,
             max_tokens: candidates.iter().map(|p| p.num_tokens).max().unwrap_or(0),
@@ -408,30 +419,27 @@ fn combined_query<B: Backend>(
     // A caller may compose Peer coverage after inventory construction. Apply
     // it to this transaction without changing the immutable key indices.
     let reused_pages: HashSet<_> = reused.iter().map(|p| (p.group_id, p.slot)).collect();
-    let supplied: HashSet<_> = if reused_pages.is_empty() {
-        HashSet::new()
-    } else {
-        plan.objects
-            .iter()
-            .filter(|o| o.slot >= 0 && reused_pages.contains(&(o.group_id, o.slot)))
-            .map(|o| o.key.as_str())
-            .collect()
-    };
+    let supplied: HashSet<u32> = plan
+        .indexed_slots
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &(group, slot))| {
+            (slot >= 0 && reused_pages.contains(&(group, slot))).then_some(i as u32)
+        })
+        .collect();
     let needs_trim = !supplied.is_empty()
         && request
             .layouts
             .iter()
             .flat_map(|l| l.full_kv.iter().chain(&l.checkpoints))
             .flat_map(|entry| &entry.objects)
-            .any(|&i| supplied.contains(request.objects[i as usize].key.as_str()));
+            .any(|i| supplied.contains(i));
     let mut trimmed;
     let request = if needs_trim {
         trimmed = request.clone();
         for layout in &mut trimmed.layouts {
             for entry in layout.full_kv.iter_mut().chain(&mut layout.checkpoints) {
-                entry
-                    .objects
-                    .retain(|&i| !supplied.contains(request.objects[i as usize].key.as_str()));
+                entry.objects.retain(|i| !supplied.contains(i));
             }
         }
         &trimmed
@@ -455,6 +463,7 @@ fn combined_query<B: Backend>(
         return Ok(None);
     }
     let mut locations = HashMap::with_capacity(reply.objects.len());
+    let mut available_indices = vec![false; request.objects.len()];
     for (index, rows) in reply.objects {
         let object = request
             .objects
@@ -465,6 +474,7 @@ fn combined_query<B: Backend>(
             .filter(|r| r.bytes == object.size && !r.endpoint.is_empty())
             .min_by(|a, b| a.endpoint.cmp(&b.endpoint))
             .ok_or_else(|| Error("invalid protected prefix replica".into()))?;
+        available_indices[index] = true;
         if locations
             .insert(object.key.as_str(), Some(replica))
             .is_some()
@@ -472,9 +482,12 @@ fn combined_query<B: Backend>(
             return Err(Error("duplicate protected prefix result".into()));
         }
     }
-    let Some(mut selected) =
+    let selected = if let Some(resolve) = &plan.indexed_resolve {
+        resolve(&|index| available_indices[index], reused)?
+    } else {
         (plan.resolve)(&plan.objects, &|key| locations.contains_key(key), reused)?
-    else {
+    };
+    let Some(mut selected) = selected else {
         return Ok(None);
     };
     let reused: HashSet<_> = reused.iter().map(|p| (p.group_id, p.slot)).collect();
@@ -492,7 +505,7 @@ fn combined_query<B: Backend>(
             bytes = bytes
                 .checked_add(replica.bytes)
                 .ok_or_else(|| Error("prefix byte count overflow".into()))?;
-            unique.push((object.key.clone(), replica));
+            unique.push((object.key.to_string(), replica));
         }
     }
     if unique.is_empty() || bytes > limits.max_prepare_bytes {
@@ -531,26 +544,26 @@ fn query_one_inventory<B: Backend>(
         if is_reused(object) {
             continue;
         }
-        if let Some(index) = inventory.get(&object.key) {
+        if let Some(index) = inventory.get(object.key.as_str()) {
             if index.bytes != object.bytes {
                 return Err(Error("conflicting object sizes".into()));
             }
         } else {
             let position = keys.len();
             inventory.insert(
-                object.key.clone(),
+                object.key.to_string(),
                 ObjectIndex {
                     bytes: object.bytes,
                     position,
                 },
             );
-            if let Some(checkpoint) = plan.fallback_tokens.get(&object.key) {
+            if let Some(checkpoint) = plan.fallback_tokens.get(object.key.as_str()) {
                 checkpoint_families
                     .entry((checkpoint.layout, checkpoint.family))
                     .or_default()
                     .push(position);
             }
-            keys.push(object.key.clone());
+            keys.push(object.key.to_string());
         }
     }
     let mut locations = HashMap::new();
@@ -593,7 +606,7 @@ fn query_one_inventory<B: Backend>(
         if candidate
             .objects
             .iter()
-            .all(|o| is_reused(o) || locations.contains_key(&o.key))
+            .all(|o| is_reused(o) || locations.contains_key(o.key.as_str()))
         {
             break;
         }
@@ -627,7 +640,7 @@ fn query_one_inventory<B: Backend>(
             .objects
             .iter()
             .filter(|o| first_history_slots.get(&o.group_id) == Some(&o.slot))
-            .filter(|o| !is_reused(o) && !checked.contains(&o.key))
+            .filter(|o| !is_reused(o) && !checked.contains(o.key.as_str()))
             .map(|o| o.key.as_str())
             .collect();
         let mut positions: Vec<_> = needed
@@ -653,20 +666,21 @@ fn query_one_inventory<B: Backend>(
             .objects
             .iter()
             .filter(|o| plan.full_history_groups.contains(&o.group_id))
-            .all(|o| is_reused(o) || locations.contains_key(&o.key));
-        let checkpoint_pending = candidate
-            .objects
-            .iter()
-            .any(|o| plan.fallback_tokens.contains_key(&o.key) && !locations.contains_key(&o.key));
+            .all(|o| is_reused(o) || locations.contains_key(o.key.as_str()));
+        let checkpoint_pending = candidate.objects.iter().any(|o| {
+            plan.fallback_tokens.contains_key(o.key.as_str())
+                && !locations.contains_key(o.key.as_str())
+        });
         if !checked.is_empty()
             && history_ready
             && checkpoint_pending
             && batch.len() < limits.max_query_keys
         {
-            let source = candidate
-                .objects
-                .iter()
-                .find_map(|o| plan.fallback_tokens.get(&o.key).map(|entry| entry.layout));
+            let source = candidate.objects.iter().find_map(|o| {
+                plan.fallback_tokens
+                    .get(o.key.as_str())
+                    .map(|entry| entry.layout)
+            });
             // Probe the same physical shard that ruled out a higher checkpoint.
             // Other groups and owners remain mandatory in the selected plan.
             let family = missed_checkpoints
@@ -738,10 +752,10 @@ fn query_one_inventory<B: Backend>(
     selected.objects.retain(|o| !is_reused(o));
     let mut unique = BTreeMap::new();
     for object in &selected.objects {
-        let Some(replica) = locations.get(&object.key) else {
+        let Some(replica) = locations.get(object.key.as_str()) else {
             return Err(Error("matched dependency absent from query results".into()));
         };
-        unique.insert(object.key.clone(), replica.clone());
+        unique.insert(object.key.to_string(), replica.clone());
     }
     let bytes = unique
         .values()
@@ -981,16 +995,20 @@ impl LookupContext {
             object: Object,
             key_group: u32,
             key_rank: i64,
-            suffixes: HashMap<i32, String>,
+            suffixes: Vec<(i32, Arc<str>, u32)>,
         }
         impl Template {
             fn key(&self, prefix: &str, hash: &str, offset: i32) -> String {
-                let Some(suffix) = self.suffixes.get(&offset) else {
+                let Ok(index) = self
+                    .suffixes
+                    .binary_search_by_key(&offset, |(offset, _, _)| *offset)
+                else {
                     // Native matching can also describe a local dependency;
                     // an ordinal outside the queried inventory keeps exactly
                     // the ordinary key format.
                     return object_key(prefix, hash, self.key_group, offset, self.key_rank);
                 };
+                let suffix = &self.suffixes[index].1;
                 let mut key = String::with_capacity(prefix.len() + hash.len() + suffix.len() + 1);
                 key.push_str(prefix);
                 key.push('_');
@@ -1000,7 +1018,7 @@ impl LookupContext {
             }
         }
         struct SourceLayout {
-            prefix: String,
+            prefix: Arc<str>,
             groups: HashMap<u32, Vec<Template>>,
             physical: HashMap<u32, Vec<usize>>,
         }
@@ -1030,7 +1048,7 @@ impl LookupContext {
                     })
                     .collect();
                 Self {
-                    prefix,
+                    prefix: prefix.into(),
                     groups,
                     physical,
                 }
@@ -1058,7 +1076,7 @@ impl LookupContext {
                 templates.push(Template {
                     key_group: object.group_id,
                     key_rank,
-                    suffixes: HashMap::new(),
+                    suffixes: Vec::new(),
                     object,
                 });
             }
@@ -1093,7 +1111,7 @@ impl LookupContext {
                         object,
                         key_group,
                         key_rank: 0,
-                        suffixes: HashMap::new(),
+                        suffixes: Vec::new(),
                     });
                 }
                 sources.push(SourceLayout::new(source_prefix, templates));
@@ -1104,14 +1122,35 @@ impl LookupContext {
         // instead of repeating integer formatting for every candidate page.
         let mut offsets = HashMap::<u32, HashSet<i32>>::new();
         for object in &metadata.objects {
-            offsets.entry(object.key.group_id).or_default().insert(object.key.page_offset);
+            offsets
+                .entry(object.key.group_id)
+                .or_default()
+                .insert(object.key.page_offset);
         }
+        let mut suffix_names = Vec::<Arc<str>>::new();
+        let mut suffix_ids = HashMap::new();
         for source in &mut sources {
             for (&group, templates) in &mut source.groups {
                 for template in templates {
-                    template.suffixes = offsets[&group].iter().map(|&offset| {
-                        (offset, format!("|g{}|o{offset}|r{}|c0", template.key_group, template.key_rank))
-                    }).collect();
+                    template.suffixes = offsets[&group]
+                        .iter()
+                        .map(|&offset| {
+                            let text: Arc<str> = format!(
+                                "|g{}|o{offset}|r{}|c0",
+                                template.key_group, template.key_rank
+                            )
+                            .into();
+                            let next = suffix_names.len() as u32;
+                            let id = *suffix_ids.entry(text.clone()).or_insert_with(|| {
+                                suffix_names.push(text.clone());
+                                next
+                            });
+                            (offset, text, id)
+                        })
+                        .collect();
+                    template
+                        .suffixes
+                        .sort_unstable_by_key(|(offset, _, _)| *offset);
                 }
             }
         }
@@ -1129,21 +1168,75 @@ impl LookupContext {
             max_batch_objects: limits.max_query_keys,
             ..Default::default()
         };
+        let mut families = HashMap::new();
+        let mut contents = HashMap::new();
+        let content_indices: Vec<_> = metadata
+            .objects
+            .iter()
+            .map(|o| {
+                let next = contents.len() as u32;
+                *contents
+                    .entry((o.key.content_hash.as_str(), o.key.page_offset))
+                    .or_insert(next)
+            })
+            .collect();
         let mut object_indices = HashMap::new();
+        let mut key_components = Vec::new();
+        let mut indexed_slots = Vec::new();
         let mut descriptions = Vec::new();
+        let mut hashes = HashMap::<String, u32>::new();
+        let mut hash_names = Vec::<Arc<str>>::new();
+        for logical in &metadata.objects {
+            if !hashes.contains_key(logical.key.content_hash.as_str()) {
+                let id = hash_names.len() as u32;
+                hash_names.push(logical.key.content_hash.as_str().into());
+                hashes.insert(logical.key.content_hash.clone(), id);
+            }
+        }
+        let mut prefix_names = Vec::<Arc<str>>::new();
+        let mut prefix_ids = HashMap::new();
+        let source_prefixes: Vec<_> = sources
+            .iter()
+            .map(|source| {
+                let next = prefix_names.len() as u32;
+                *prefix_ids.entry(source.prefix.clone()).or_insert_with(|| {
+                    prefix_names.push(source.prefix.clone());
+                    next
+                })
+            })
+            .collect();
         let mut choices = Vec::<Vec<Dependencies>>::new();
-        for source in &sources {
+        for (source_index, source) in sources.iter().enumerate() {
             let physical_count: usize = metadata
                 .objects
                 .iter()
                 .map(|o| source.physical[&o.key.group_id].len())
                 .sum();
             request.objects.reserve(physical_count);
+            indexed_slots.reserve(physical_count);
             descriptions.reserve(physical_count);
             object_indices.reserve(physical_count);
             let mut dependencies = Vec::with_capacity(metadata.objects.len());
             let mut full = BTreeMap::<i32, Vec<u32>>::new();
-            for logical in &metadata.objects {
+            let family_ids: HashMap<_, Vec<u32>> = source
+                .groups
+                .iter()
+                .map(|(&group, templates)| {
+                    (
+                        group,
+                        templates
+                            .iter()
+                            .map(|t| {
+                                let next = families.len() as u32;
+                                *families
+                                    .entry((source.prefix.as_ref(), t.key_group, t.key_rank))
+                                    .or_insert(next)
+                            })
+                            .collect(),
+                    )
+                })
+                .collect();
+            for (logical_index, logical) in metadata.objects.iter().enumerate() {
                 let group = logical.key.group_id;
                 let is_state = state_groups.contains(&group);
                 let is_full = full_history_groups.contains(&group);
@@ -1152,19 +1245,25 @@ impl LookupContext {
                 let mut indices = Vec::new();
                 let mut bytes = 0u64;
                 if !supplied {
-                    indices.reserve_exact(source.physical[&group].len());
-                    for &t in &source.physical[&group] {
-                        let template = &source.groups[&group][t];
-                        let identity = (
-                            source.prefix.as_str(),
-                            logical.key.content_hash.as_str(),
-                            template.key_group,
-                            logical.key.page_offset,
-                            template.key_rank,
-                        );
+                    let physical = &source.physical[&group];
+                    let templates = &source.groups[&group];
+                    let family_ids = &family_ids[&group];
+                    let hash = hashes[logical.key.content_hash.as_str()];
+                    let suffix = templates[0]
+                        .suffixes
+                        .binary_search_by_key(&logical.key.page_offset, |(offset, _, _)| *offset)
+                        .map_err(|_| Error("missing query object ordinal".into()))?;
+                    indices.reserve_exact(physical.len());
+                    for &t in physical {
+                        let template = &templates[t];
+                        let identity = (family_ids[t], content_indices[logical_index]);
                         let index = *object_indices.entry(identity).or_insert_with(|| {
-                            let (prefix, hash, _, offset, _) = identity;
-                            let key = template.key(prefix, hash, offset);
+                            key_components.push((
+                                source_prefixes[source_index],
+                                hash,
+                                template.suffixes[suffix].2,
+                            ));
+                            let key: offload::PrefixKey = "".into();
                             let index = request.objects.len() as u32;
                             request.objects.push(offload::PrefixObject {
                                 key: key.clone(),
@@ -1178,6 +1277,7 @@ impl LookupContext {
                                 bytes: template.object.bytes,
                                 fragments: template.object.fragments.clone(),
                             });
+                            indexed_slots.push((logical.key.group_id, logical.slot));
                             index
                         });
                         if request.objects[index as usize].size != template.object.bytes {
@@ -1228,8 +1328,38 @@ impl LookupContext {
             });
             choices.push(dependencies);
         }
+        for ((object, description), key) in
+            request
+                .objects
+                .iter_mut()
+                .zip(&mut descriptions)
+                .zip(offload::PrefixKey::indexed(
+                    prefix_names,
+                    hash_names,
+                    suffix_names,
+                    key_components,
+                )?)
+        {
+            object.key = key.clone();
+            description.key = key;
+        }
         // The final transfer plan is materialized only for the selected hit.
         metadata.checkpoints.clear();
+        let logical_indices: HashMap<_, _> = metadata
+            .objects
+            .iter()
+            .enumerate()
+            .map(|(i, o)| {
+                (
+                    (
+                        o.key.group_id,
+                        hashes[o.key.content_hash.as_str()],
+                        o.key.page_offset,
+                    ),
+                    i,
+                )
+            })
+            .collect();
         let prompt = prompt.clone();
         let resolver = scheduler.clone();
         tracing::info!(
@@ -1245,100 +1375,117 @@ impl LookupContext {
                 .sum::<usize>(),
             "L3 query phase"
         );
+        let indexed_resolve: Arc<IndexedResolver> = Arc::new(move |available, reused| {
+            let reused: HashSet<_> = reused.iter().map(|p| (p.group_id, p.slot)).collect();
+            let mut best: Option<PrefixPlan> = None;
+            for (variant, source) in sources.iter().enumerate() {
+                let mut hits = Vec::new();
+                let mut costs = Vec::new();
+                for (i, logical) in metadata.objects.iter().enumerate() {
+                    let dep = &choices[variant][i];
+                    let supplied =
+                        logical.slot >= 0 && reused.contains(&(logical.key.group_id, logical.slot));
+                    if supplied || dep.indices.iter().all(|&i| available(i as usize)) {
+                        hits.push(logical.key.clone());
+                        costs.push(if supplied { 0 } else { dep.bytes });
+                    }
+                }
+                let match_started = Instant::now();
+                let matched = {
+                    let waiting = ts_scheduler::profile::span("L3::match_lock");
+                    let scheduler = resolver.lock();
+                    drop(waiting);
+                    let lock_time = match_started.elapsed();
+                    let matching = ts_scheduler::profile::span("L3::match");
+                    let result = scheduler
+                        .resumable_storage_objects_with_budget(
+                            &prompt.tokens,
+                            &prompt.prefix_hashes,
+                            boundary,
+                            &hits,
+                            &costs,
+                            limits.max_prepare_bytes,
+                        )
+                        .map_err(|e| Error(e.to_string()));
+                    drop(matching);
+                    drop(scheduler);
+                    tracing::info!(
+                        stage = "native_match",
+                        wall_ms = match_started.elapsed().as_secs_f64() * 1000.,
+                        lock_ms = lock_time.as_secs_f64() * 1000.,
+                        variant,
+                        "L3 query phase"
+                    );
+                    result?
+                };
+                if matched.max_tokens <= best.as_ref().map_or(0, |p| p.num_tokens) {
+                    continue;
+                }
+                let mut objects = Vec::new();
+                for dependency in matched.objects {
+                    if dependency.slot >= 0
+                        && reused.contains(&(dependency.key.group_id, dependency.slot))
+                    {
+                        continue;
+                    }
+                    let logical = logical_indices
+                        .get(&(
+                            dependency.key.group_id,
+                            *hashes
+                                .get(dependency.key.content_hash.as_str())
+                                .ok_or_else(|| {
+                                    Error("native match requires an unqueried dependency".into())
+                                })?,
+                            dependency.key.page_offset,
+                        ))
+                        .ok_or_else(|| {
+                            Error("native match requires an unqueried dependency".into())
+                        })?;
+                    if choices[variant][*logical]
+                        .indices
+                        .iter()
+                        .any(|&i| !available(i as usize))
+                    {
+                        return Err(Error(
+                            "native match requires an unavailable dependency".into(),
+                        ));
+                    }
+                    for template in &source.groups[&dependency.key.group_id] {
+                        let key = template.key(
+                            &source.prefix,
+                            &dependency.key.content_hash,
+                            dependency.key.page_offset,
+                        );
+                        objects.push(Object {
+                            key: key.into(),
+                            slot: dependency.slot,
+                            rank: template.object.rank,
+                            group_id: template.object.group_id,
+                            bytes: template.object.bytes,
+                            fragments: template.object.fragments.clone(),
+                        });
+                    }
+                }
+                best = Some(PrefixPlan {
+                    num_tokens: matched.max_tokens,
+                    members,
+                    objects,
+                });
+            }
+            Ok(best)
+        });
         Ok(LookupPlan {
             request: Some(request),
+            indexed_slots,
+            indexed_resolve: Some(indexed_resolve.clone()),
+            objects: descriptions,
             recovery: None,
             history: None,
             max_tokens: boundary,
-            objects: descriptions,
             fallback_tokens: HashMap::new(),
             full_history_groups,
             resolve: Arc::new(move |inventory, available, reused| {
-                let reused: HashSet<_> = reused.iter().map(|p| (p.group_id, p.slot)).collect();
-                let mut best: Option<PrefixPlan> = None;
-                for (variant, source) in sources.iter().enumerate() {
-                    let mut hits = Vec::new();
-                    let mut costs = Vec::new();
-                    for (i, logical) in metadata.objects.iter().enumerate() {
-                        let dep = &choices[variant][i];
-                        let supplied = logical.slot >= 0
-                            && reused.contains(&(logical.key.group_id, logical.slot));
-                        if supplied
-                            || dep
-                                .indices
-                                .iter()
-                                .all(|&i| available(&inventory[i as usize].key))
-                        {
-                            hits.push(logical.key.clone());
-                            costs.push(if supplied { 0 } else { dep.bytes });
-                        }
-                    }
-                    let match_started = Instant::now();
-                    let matched = {
-                        let waiting = ts_scheduler::profile::span("L3::match_lock");
-                        let scheduler = resolver.lock();
-                        drop(waiting);
-                        let lock_time = match_started.elapsed();
-                        let matching = ts_scheduler::profile::span("L3::match");
-                        let result = scheduler
-                            .resumable_storage_objects_with_budget(
-                                &prompt.tokens,
-                                &prompt.prefix_hashes,
-                                boundary,
-                                &hits,
-                                &costs,
-                                limits.max_prepare_bytes,
-                            )
-                            .map_err(|e| Error(e.to_string()));
-                        drop(matching);
-                        drop(scheduler);
-                        tracing::info!(
-                            stage = "native_match",
-                            wall_ms = match_started.elapsed().as_secs_f64() * 1000.,
-                            lock_ms = lock_time.as_secs_f64() * 1000.,
-                            variant,
-                            "L3 query phase"
-                        );
-                        result?
-                    };
-                    if matched.max_tokens <= best.as_ref().map_or(0, |p| p.num_tokens) {
-                        continue;
-                    }
-                    let mut objects = Vec::new();
-                    for dependency in matched.objects {
-                        if dependency.slot >= 0
-                            && reused.contains(&(dependency.key.group_id, dependency.slot))
-                        {
-                            continue;
-                        }
-                        for template in &source.groups[&dependency.key.group_id] {
-                            let key = template.key(
-                                &source.prefix,
-                                &dependency.key.content_hash,
-                                dependency.key.page_offset,
-                            );
-                            if !available(&key) {
-                                return Err(Error(
-                                    "native match requires an unavailable dependency".into(),
-                                ));
-                            }
-                            objects.push(Object {
-                                key,
-                                slot: dependency.slot,
-                                rank: template.object.rank,
-                                group_id: template.object.group_id,
-                                bytes: template.object.bytes,
-                                fragments: template.object.fragments.clone(),
-                            });
-                        }
-                    }
-                    best = Some(PrefixPlan {
-                        num_tokens: matched.max_tokens,
-                        members,
-                        objects,
-                    });
-                }
-                Ok(best)
+                indexed_resolve(&|index| available(inventory[index].key.as_str()), reused)
             }),
         })
     }
@@ -1563,9 +1710,10 @@ impl Hit {
         for destination in destinations {
             for rank in 0..self.plan.members {
                 if !available.contains(&(rank, destination.group_id, destination.slot)) {
-                    return Err(Error(
-                        "admitted destination missing from storage plan".into(),
-                    ));
+                    return Err(Error(format!(
+                        "admitted destination missing from storage plan: rank={rank} group={} slot={} boundary={} planned_objects={}",
+                        destination.group_id, destination.slot, self.plan.num_tokens, self.plan.objects.len()
+                    )));
                 }
             }
         }
@@ -1669,12 +1817,12 @@ pub fn query<B: Backend>(
             {
                 return Err(Error("invalid or duplicated prefix dependency".into()));
             }
-            if let Some(bytes) = sizes.insert(object.key.clone(), object.bytes) {
+            if let Some(bytes) = sizes.insert(object.key.to_string(), object.bytes) {
                 if bytes != object.bytes {
                     return Err(Error("conflicting object sizes".into()));
                 }
             } else {
-                keys.push(object.key.clone());
+                keys.push(object.key.to_string());
                 if keys.len() > limits.max_query_keys {
                     return Err(Error("query key budget exceeded".into()));
                 }
@@ -1696,7 +1844,7 @@ pub fn query<B: Backend>(
         let mut selected = BTreeMap::new();
         let mut complete = true;
         for object in &plan.objects {
-            let location = locations[&object.key]
+            let location = locations[object.key.as_str()]
                 .iter()
                 .filter(|r| r.bytes == object.bytes && !r.endpoint.is_empty())
                 .min_by(|a, b| a.endpoint.cmp(&b.endpoint));
@@ -1704,7 +1852,7 @@ pub fn query<B: Backend>(
                 complete = false;
                 break;
             };
-            selected.insert(object.key.clone(), replica.clone());
+            selected.insert(object.key.to_string(), replica.clone());
         }
         if !complete {
             continue;
@@ -1903,7 +2051,7 @@ impl<R: ReadingSource> ReadingPrefix<R> {
                 return Err(Error("prepared source shape mismatch".into()));
             }
             for (key, address) in batch.keys.iter().zip(&source.addresses) {
-                sources.insert(key, (source.session.as_str(), *address));
+                sources.insert(key.as_str(), (source.session.as_str(), *address));
             }
         }
         self.plan
@@ -1912,7 +2060,7 @@ impl<R: ReadingSource> ReadingPrefix<R> {
             .filter(|o| o.rank == rank)
             .map(|o| {
                 let (session, address) = sources
-                    .get(&o.key)
+                    .get(o.key.as_str())
                     .ok_or_else(|| Error("missing prepared dependency".into()))?;
                 if *address == 0 || address.checked_add(o.bytes).is_none() {
                     return Err(Error("invalid prepared address range".into()));
@@ -2214,7 +2362,7 @@ mod tests {
         candidate.objects[0].key = "missing-first-kv".into();
         for slot in 2..32 {
             candidate.objects.push(Object {
-                key: format!("later-{slot}"),
+                key: format!("later-{slot}").into(),
                 rank: 0,
                 group_id: 0,
                 slot,
@@ -2335,7 +2483,7 @@ mod tests {
         long.objects[1].key = "missing-history-page".into();
         for slot in 2..1024 {
             long.objects.push(Object {
-                key: format!("unreachable-state-{slot}"),
+                key: format!("unreachable-state-{slot}").into(),
                 rank: 0,
                 group_id: 1,
                 slot: 1,
@@ -2370,7 +2518,7 @@ mod tests {
                 candidate.num_tokens = page * 128;
                 candidate.objects[1].slot = 1;
                 if page != 1 {
-                    candidate.objects[1].key = format!("absent-state-{page}");
+                    candidate.objects[1].key = format!("absent-state-{page}").into();
                 }
                 candidate
             })
@@ -2595,7 +2743,7 @@ mod tests {
         let mut backend = store();
         let mut private = plan(1);
         for object in &mut private.objects {
-            object.key = format!("private-{}", object.key);
+            object.key = format!("private-{}", object.key).into();
         }
         let shared = plan(1);
         let hit = query(&backend, &[private.clone(), shared.clone()], LIMITS)

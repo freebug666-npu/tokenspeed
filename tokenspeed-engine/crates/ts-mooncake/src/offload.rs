@@ -50,11 +50,14 @@ pub struct Replica {
     pub generation: [u64; 2],
 }
 
+mod prefix_key;
+pub use prefix_key::PrefixKey;
+
 /// One immutable object named by a combined prefix query.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct PrefixObject {
     /// Immutable object key.
-    pub key: String,
+    pub key: PrefixKey,
     /// Expected complete object size in bytes.
     pub size: u64,
 }
@@ -180,6 +183,7 @@ fn encode_prefix_request(
     query: &PrefixQuery,
     tenant: &str,
     timeout: Duration,
+    compact: bool,
 ) -> Result<Vec<u8>, Error> {
     fn count(out: &mut Vec<u8>, n: usize) -> Result<(), Error> {
         let n = u32::try_from(n).map_err(|_| Error("prefix binary count overflow".into()))?;
@@ -197,16 +201,133 @@ fn encode_prefix_request(
         }
         Ok(())
     }
-    let mut out = Vec::with_capacity(query.objects.len() * 128);
+    let mut out = Vec::with_capacity(query.objects.len() * if compact { 24 } else { 128 });
     out.extend((timeout_ms(timeout)? as u32).to_le_bytes());
     count(&mut out, query.max_batch_objects)?;
     count(&mut out, tenant.len())?;
     out.extend_from_slice(tenant.as_bytes());
-    count(&mut out, query.objects.len())?;
-    for object in &query.objects {
-        count(&mut out, object.key.len())?;
-        out.extend_from_slice(object.key.as_bytes());
-        out.extend(object.size.to_le_bytes());
+    if compact {
+        let direct =
+            query
+                .objects
+                .first()
+                .and_then(|o| o.key.table())
+                .and_then(|(table, index)| {
+                    (index == 0
+                        && table.objects.len() == query.objects.len()
+                        && query.objects.iter().enumerate().all(|(i, o)| {
+                            o.key
+                                .table()
+                                .is_some_and(|(t, j)| std::ptr::eq(table, t) && i == j)
+                        }))
+                    .then_some(table)
+                });
+        if let Some(table) = direct {
+            for (kind, values) in table.dictionaries.iter().enumerate() {
+                if values
+                    .iter()
+                    .any(|value| !prefix_key::valid_component(value, kind))
+                {
+                    return Err(Error("invalid compact query component".into()));
+                }
+                count(&mut out, values.len())?;
+                for value in values {
+                    count(&mut out, value.len())?;
+                    out.extend_from_slice(value.as_bytes());
+                }
+            }
+            count(&mut out, query.objects.len())?;
+            for (object, parts) in query.objects.iter().zip(&table.objects) {
+                let [p, h, s] = parts.names;
+                if table.dictionaries[0][p as usize].len()
+                    + table.dictionaries[1][h as usize].len()
+                    + table.dictionaries[2][s as usize].len()
+                    + 1
+                    > 4096
+                {
+                    return Err(Error("oversized compact query key".into()));
+                }
+                out.extend(p.to_le_bytes());
+                out.extend(h.to_le_bytes());
+                out.extend(s.to_le_bytes());
+                out.extend(object.size.to_le_bytes());
+            }
+        } else {
+            #[derive(Default)]
+            struct Dictionary<'a> {
+                values: Vec<&'a str>,
+                content: std::collections::HashMap<&'a str, u32>,
+                pointers: std::collections::HashMap<*const str, u32>,
+            }
+            impl<'a> Dictionary<'a> {
+                fn intern(&mut self, value: &'a str) -> u32 {
+                    let ptr = value as *const str;
+                    if let Some(&index) = self.pointers.get(&ptr) {
+                        return index;
+                    }
+                    let next = self.values.len() as u32;
+                    let index = *self.content.entry(value).or_insert_with(|| {
+                        self.values.push(value);
+                        next
+                    });
+                    self.pointers.insert(ptr, index);
+                    index
+                }
+            }
+            let mut prefixes = Dictionary::default();
+            let mut hashes = Dictionary::default();
+            let mut suffixes = Dictionary::default();
+            let mut objects = Vec::with_capacity(query.objects.len());
+            for object in &query.objects {
+                let (prefix, hash, suffix) = object
+                    .key
+                    .components()
+                    .ok_or_else(|| Error("compact query requires component keys".into()))?;
+                if prefix
+                    .len()
+                    .saturating_add(hash.len())
+                    .saturating_add(suffix.len())
+                    .saturating_add(1)
+                    > 4096
+                {
+                    return Err(Error("oversized compact query key".into()));
+                }
+                objects.push((
+                    prefixes.intern(prefix),
+                    hashes.intern(hash),
+                    suffixes.intern(suffix),
+                    object.size,
+                ));
+            }
+            for (kind, dictionary) in [&prefixes, &hashes, &suffixes].into_iter().enumerate() {
+                if dictionary
+                    .values
+                    .iter()
+                    .any(|value| !prefix_key::valid_component(value, kind))
+                {
+                    return Err(Error("invalid compact query component".into()));
+                }
+                count(&mut out, dictionary.values.len())?;
+                for value in &dictionary.values {
+                    count(&mut out, value.len())?;
+                    out.extend_from_slice(value.as_bytes());
+                }
+            }
+            count(&mut out, objects.len())?;
+            for (prefix, hash, suffix, size) in objects {
+                out.extend(prefix.to_le_bytes());
+                out.extend(hash.to_le_bytes());
+                out.extend(suffix.to_le_bytes());
+                out.extend(size.to_le_bytes());
+            }
+        }
+    } else {
+        count(&mut out, query.objects.len())?;
+        for object in &query.objects {
+            count(&mut out, object.key.len())?;
+            out.extend_from_slice(object.key.as_bytes());
+            out.extend(object.size.to_le_bytes());
+        }
     }
     count(&mut out, query.layouts.len())?;
     for layout in &query.layouts {
@@ -301,6 +422,7 @@ pub struct Client {
     call: Call,
     prefix_call: Option<Call>,
     prefix_binary: Option<PrefixBinaryCall>,
+    prefix_compact: Option<PrefixBinaryCall>,
     free: Free,
     observer: Mutex<Option<QueryObserver>>,
     query_key_limit: usize,
@@ -358,6 +480,10 @@ impl Client {
                     .map(|call| *call),
                 prefix_binary: library
                     .get::<PrefixBinaryCall>(b"ts_mooncake_offload_prefix_binary_v1")
+                    .ok()
+                    .map(|call| *call),
+                prefix_compact: library
+                    .get::<PrefixBinaryCall>(b"ts_mooncake_offload_prefix_binary_v2")
                     .ok()
                     .map(|call| *call),
                 free: *library
@@ -494,14 +620,17 @@ impl Client {
                 "native SDK lacks combined prefix query support".into(),
             ));
         }
+        let compact = self.prefix_compact.is_some()
+            && query.objects.iter().all(|o| o.key.components().is_some());
         if tenant.is_empty()
             || tenant.len() > 4096
             || tenant.contains('\0')
             || query.max_batch_objects == 0
             || query.max_batch_objects > 8192
-            || query.objects.iter().any(|o| {
-                o.key.is_empty() || o.key.len() > 4096 || o.key.contains('\0') || o.size == 0
-            })
+            || query
+                .objects
+                .iter()
+                .any(|o| o.size == 0 || (!compact && !o.key.valid()))
         {
             return Err(Error("invalid combined query keys or tenant".into()));
         }
@@ -521,9 +650,14 @@ impl Client {
         let mut encode_seconds = 0.;
         let mut adapter_seconds = 0.;
         let mut decode_seconds = 0.;
-        let reply = if let Some(call) = self.prefix_binary {
+        let binary = if compact {
+            self.prefix_compact
+        } else {
+            self.prefix_binary
+        };
+        let reply = if let Some(call) = binary {
             let (host, port) = endpoint_parts(endpoint, true)?;
-            let request = encode_prefix_request(query, tenant, timeout)?;
+            let request = encode_prefix_request(query, tenant, timeout, compact)?;
             encode_seconds = encode_started.elapsed().as_secs_f64();
             let mut size = 0;
             let call_started = std::time::Instant::now();
@@ -585,7 +719,7 @@ impl Client {
         if let Some(error) = reply.error.or(reply.remote_error) {
             return Err(Error(error.to_string()));
         }
-        if self.prefix_binary.is_some() {
+        if binary.is_some() {
             if let Some(observer) = self.observer.lock().unwrap().as_ref() {
                 observer("encode", encode_seconds);
                 observer("adapter", adapter_seconds);
@@ -818,6 +952,129 @@ impl ReadingLease {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn compact_codec_roundtrips_shared_components_and_object_indices() {
+        use std::sync::Arc;
+        let mut query = PrefixQuery {
+            max_batch_objects: 4096,
+            ..Default::default()
+        };
+        // Equal text allocated separately must also refer to one dictionary value.
+        for (hash, suffix) in [
+            ("abc", "|g0|o0|r0|c0"),
+            ("def", "|g0|o0|r0|c0"),
+            ("abc", "|g1|o0|r0|c0"),
+        ] {
+            query.objects.push(PrefixObject {
+                key: PrefixKey::parts(Arc::from("ns"), Arc::from(hash), Arc::from(suffix)),
+                size: 16,
+            });
+        }
+        query.layouts.push(PrefixLayout {
+            max_tokens: 256,
+            page_size: 128,
+            full_kv: vec![
+                PrefixEntry {
+                    position: 128,
+                    objects: vec![0],
+                },
+                PrefixEntry {
+                    position: 256,
+                    objects: vec![1],
+                },
+            ],
+            checkpoints: vec![PrefixEntry {
+                position: 128,
+                objects: vec![2],
+            }],
+        });
+        let wire = encode_prefix_request(&query, "tenant", Duration::from_secs(1), true).unwrap();
+        let mut indexed = query.clone();
+        let parts = query
+            .objects
+            .iter()
+            .map(|object| {
+                let (p, h, s) = object.key.components().unwrap();
+                (Arc::from(p), Arc::from(h), Arc::from(s))
+            })
+            .collect();
+        for (object, key) in indexed.objects.iter_mut().zip(PrefixKey::shared(parts)) {
+            object.key = key;
+        }
+        assert_eq!(
+            encode_prefix_request(&indexed, "tenant", Duration::from_secs(1), true).unwrap(),
+            wire
+        );
+
+        struct Reader<'a>(&'a [u8]);
+        impl Reader<'_> {
+            fn take(&mut self, n: usize) -> &[u8] {
+                let (a, b) = self.0.split_at(n);
+                self.0 = b;
+                a
+            }
+            fn u32(&mut self) -> u32 {
+                u32::from_le_bytes(self.take(4).try_into().unwrap())
+            }
+            fn text(&mut self) -> String {
+                let n = self.u32() as usize;
+                String::from_utf8(self.take(n).to_vec()).unwrap()
+            }
+            fn dict(&mut self) -> Vec<String> {
+                (0..self.u32()).map(|_| self.text()).collect()
+            }
+        }
+        let mut reader = Reader(&wire);
+        assert_eq!(reader.u32(), 1000);
+        assert_eq!(reader.u32(), 4096);
+        assert_eq!(reader.text(), "tenant");
+        let prefixes = reader.dict();
+        let hashes = reader.dict();
+        let suffixes = reader.dict();
+        assert_eq!(prefixes.len(), 1);
+        assert_eq!(hashes.len(), 2);
+        assert_eq!(suffixes.len(), 2);
+        assert_eq!(reader.u32(), query.objects.len() as u32);
+        for object in &query.objects {
+            let p = reader.u32() as usize;
+            let h = reader.u32() as usize;
+            let s = reader.u32() as usize;
+            let bytes = u64::from_le_bytes(reader.take(8).try_into().unwrap());
+            assert_eq!(
+                format!("{}_{}{}", prefixes[p], hashes[h], suffixes[s]),
+                object.key.as_str()
+            );
+            assert_eq!(bytes, object.size);
+        }
+        assert_eq!(reader.u32(), 1);
+        assert_eq!(reader.u32(), 256);
+        assert_eq!(reader.u32(), 128);
+        for entries in [&query.layouts[0].full_kv, &query.layouts[0].checkpoints] {
+            assert_eq!(reader.u32(), entries.len() as u32);
+            for entry in entries {
+                assert_eq!(reader.u32(), entry.position as u32);
+                assert_eq!(reader.u32(), entry.objects.len() as u32);
+                for &index in &entry.objects {
+                    assert_eq!(reader.u32(), index);
+                }
+            }
+        }
+        assert!(reader.0.is_empty());
+        assert!(encode_prefix_request(
+            &PrefixQuery {
+                objects: vec![PrefixObject {
+                    key: "literal".into(),
+                    size: 1
+                }],
+                ..Default::default()
+            },
+            "tenant",
+            Duration::from_secs(1),
+            true
+        )
+        .is_err());
+    }
+
     use super::*;
     #[test]
     fn combined_query_preserves_positions_and_uses_one_transport_call() {
@@ -865,6 +1122,7 @@ mod tests {
             call: rpc,
             prefix_call: Some(rpc),
             prefix_binary: None,
+            prefix_compact: None,
             free,
             observer: Mutex::new(None),
             query_key_limit: 1024,
@@ -944,6 +1202,7 @@ mod tests {
             call: rpc,
             prefix_call: None,
             prefix_binary: None,
+            prefix_compact: None,
             free,
             observer: Mutex::new(None),
             query_key_limit: 1024,
@@ -980,6 +1239,7 @@ mod tests {
         let client = Arc::new(Client {
             prefix_call: None,
             prefix_binary: None,
+            prefix_compact: None,
             prefix_query_supported: false,
             call: release,
             free,

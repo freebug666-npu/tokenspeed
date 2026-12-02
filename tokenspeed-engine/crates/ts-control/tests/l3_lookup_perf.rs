@@ -214,19 +214,19 @@ result=ts.Scheduler(cfg)
                     plan.objects
                         .iter()
                         .filter(|o| o.group_id == 0 && o.slot == 0)
-                        .map(|o| o.key.clone())
+                        .map(|o| o.key.to_string())
                         .collect()
                 }),
                 keys: if scenario == "empty" {
                     HashSet::new()
                 } else if scenario == "partial-history" {
-                    partial.objects.iter().map(|o| o.key.clone()).collect()
+                    partial.objects.iter().map(|o| o.key.to_string()).collect()
                 } else if scenario == "history-gap-with-cached-suffix" {
                     persisted
                         .objects
                         .iter()
                         .filter(|o| o.group_id != 0 || o.slot != checkpoint / 128)
-                        .map(|o| o.key.clone())
+                        .map(|o| o.key.to_string())
                         .collect()
                 } else if scenario == "partial-sparse-state" {
                     persisted
@@ -237,14 +237,14 @@ result=ts.Scheduler(cfg)
                             1 => o.key.contains(hash),
                             _ => true,
                         })
-                        .map(|o| o.key.clone())
+                        .map(|o| o.key.to_string())
                         .collect()
                 } else {
                     persisted
                         .objects
                         .iter()
                         .filter(|o| scenario == "full" || o.group_id != 1 || o.key.contains(hash))
-                        .map(|o| o.key.clone())
+                        .map(|o| o.key.to_string())
                         .collect()
                 },
             };

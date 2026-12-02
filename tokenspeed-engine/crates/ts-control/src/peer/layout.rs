@@ -1721,7 +1721,7 @@ mod tests {
         assert!(plan
             .objects
             .iter()
-            .all(|o| o.key == keys[o.group_id as usize]));
+            .all(|o| o.key.as_str() == keys[o.group_id as usize]));
         let mut staged = vec![0u8; 12];
         assert!(store
             .batch_get_into(

@@ -274,7 +274,12 @@ impl<B: Backend> Shared<B> {
                 })
                 .is_err()
             {
-                tracing::warn!(lease_id=lease.id, active=self.active.load(Ordering::Acquire), limit=settings.max_records, "L3 preparation credits unavailable");
+                tracing::warn!(
+                    lease_id = lease.id,
+                    active = self.active.load(Ordering::Acquire),
+                    limit = settings.max_records,
+                    "L3 preparation credits unavailable"
+                );
                 return Some(answer(&settings, lease, PeerAnswerKind::Pin, 0, false).1);
             }
             slot.credit = Some(ReadCredit(self.active.clone()));
@@ -733,7 +738,7 @@ fn handle<B: Backend>(
         }
         Request::Pin { lease } => {
             let Some(mut record) = records.remove(&lease) else {
-                tracing::warn!(lease_id=lease.id, "L3 preparation has no query record");
+                tracing::warn!(lease_id = lease.id, "L3 preparation has no query record");
                 return answer(settings, lease, PeerAnswerKind::Pin, 0, false);
             };
             if matches!(record.state, State::Reading(_)) && record.destinations != destinations {

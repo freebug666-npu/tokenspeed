@@ -188,7 +188,9 @@ StoragePrefixPlan StorageQueries::PrefixQueryObjects(const PromptPrefix& prompt,
             for (std::int32_t block = 0; block < prompt.max_tokens / grain; ++block) {
                 const CacheKey key{
                     .group_id = group.Id(), .content_hash = hashes[block / per_page], .page_offset = block % per_page};
-                if (present(key)) continue;
+                // Direct admission owns the complete local prefix, not
+                // incidental per-group hits above that boundary.
+                if ((block + 1) * grain <= floor && present(key)) continue;
                 ordered.push_back({(block + 1) * grain, {key, block}});
             }
         }
@@ -212,11 +214,6 @@ std::vector<StoragePrefixCheckpoint> StorageQueries::CheckpointQueryIndices(
     std::span<const StoragePrefixObject> inventory) const {
     ProfileSpan span{"StorageQueries::CheckpointQueryIndices"};
     std::vector<StoragePrefixCheckpoint> result;
-    const auto present = [&](const CacheKey& key) {
-        const auto& index = store_.Groups()[key.group_id].Index();
-        return index.Contains(store_.DevicePool(), key) ||
-               (store_.HostPool() && index.Contains(*store_.HostPool(), key));
-    };
     // Refer directly to the inventory. A window block absent from the
     // inventory was already available in Device or Host when it was built.
     const auto page_size = store_.PrefixGranularity();
@@ -232,7 +229,7 @@ std::vector<StoragePrefixCheckpoint> StorageQueries::CheckpointQueryIndices(
         const auto group = object.key.group_id;
         if (!window_indices[group].empty())
             window_indices[group][object.slot] = i;
-        else if (store_.GroupIsState(group) && !present(object.key))
+        else if (store_.GroupIsState(group))
             state_indices.insert_or_assign(object.key, i);
     }
     for (auto full = prompt.max_tokens; full > floor; full -= page_size) {
@@ -276,15 +273,24 @@ StoragePrefixPlan StorageQueries::ResumablePrefixObjects(const PromptPrefix& pro
     std::unordered_map<CacheKey, std::uint64_t, CacheKeyHash> bytes;
     bytes.reserve(hits.size());
     for (std::size_t i = 0; i < hits.size(); ++i) bytes.emplace(hits[i], sizes[i]);
+    const auto local = prober_.ProbePromptPrefix(prompt);
+    const auto floor = std::max(local.device.num_common_tokens, local.host.num_common_tokens);
+    std::unordered_set<ContentHash> local_hashes;
+    local_hashes.reserve(floor / store_.PrefixGranularity());
+    for (const auto& hash : prompt.prefix_hashes.first(floor / store_.PrefixGranularity())) local_hashes.emplace(hash);
+    const auto local_source = [&](const CacheKey& key) { return local_hashes.contains(key.content_hash); };
     const auto prepared = prober_.ResolvePreparedPrefixKeys(prompt);
     const auto& keys = *prepared;
     const auto contains = [&](const CacheKey& key, CacheTier tier) {
         const auto& index = store_.Groups()[key.group_id].Index();
-        if (tier == CacheTier::kDevice) return index.Contains(store_.DevicePool(), key);
-        return bytes.contains(key) || (store_.HostPool() && index.Contains(*store_.HostPool(), key));
+        if (tier == CacheTier::kDevice) return local_source(key) && index.Contains(store_.DevicePool(), key);
+        return bytes.contains(key) ||
+               (local_source(key) && store_.HostPool() && index.Contains(*store_.HostPool(), key));
     };
     const auto cost = [&](const CacheKey& key) -> std::uint64_t {
-        if (store_.HostPool() && store_.Groups()[key.group_id].Index().Contains(*store_.HostPool(), key)) return 0;
+        if (local_source(key) && store_.HostPool() &&
+            store_.Groups()[key.group_id].Index().Contains(*store_.HostPool(), key))
+            return 0;
         const auto it = bytes.find(key);
         return it == bytes.end() ? 0 : it->second;
     };
@@ -307,8 +313,8 @@ StoragePrefixPlan StorageQueries::ResumablePrefixObjects(const PromptPrefix& pro
         for (std::int32_t block = 0; block < upper / grain; ++block) {
             const auto& key = keys[group][block];
             const auto& index = store_.Groups()[group].Index();
-            const bool device = index.Contains(store_.DevicePool(), key);
-            const bool local_host = store_.HostPool() && index.Contains(*store_.HostPool(), key);
+            const bool device = local_source(key) && index.Contains(store_.DevicePool(), key);
+            const bool local_host = local_source(key) && store_.HostPool() && index.Contains(*store_.HostPool(), key);
             const auto found = bytes.find(key);
             const bool host = local_host || found != bytes.end();
             if (prefix_closed && !device && !host) {
@@ -367,7 +373,8 @@ StoragePrefixPlan StorageQueries::ResumablePrefixObjects(const PromptPrefix& pro
                 const CacheKey key =
                     state ? CacheKey{.group_id = static_cast<std::uint32_t>(range.group), .content_hash = hash}
                           : keys[range.group][block];
-                if (store_.HostPool() && store_.Groups()[range.group].Index().Contains(*store_.HostPool(), key))
+                if (local_source(key) && store_.HostPool() &&
+                    store_.Groups()[range.group].Index().Contains(*store_.HostPool(), key))
                     continue;
                 out.objects.push_back({key, state ? kPeerStateSlot : block});
             }

@@ -104,7 +104,8 @@ public:
     // landing. Pure metadata: neither Host nor Device references are acquired.
     // Linear inventory: each history/window block once, plus checkpoint keys.
     StoragePrefixInventory PrefixQueryInventory(const PromptPrefix& prompt) const;
-    // Ordinary matcher over external availability; returns only nonlocal dependencies.
+    // Direct landing owns every dependency above its complete local prefix.
+    // Incidental per-group Device/Host hits are not leased foreign sources.
     StoragePrefixPlan ResumablePrefixObjects(const PromptPrefix& prompt, std::span<const CacheKey> hits,
                                              std::span<const std::uint64_t> sizes, std::uint64_t max_bytes) const;
     StoragePrefixPlan SharedPrefixObjects(const PromptPrefix& prompt, std::size_t max_keys) const;

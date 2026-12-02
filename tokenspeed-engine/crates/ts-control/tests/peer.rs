@@ -317,7 +317,7 @@ result = ts.Scheduler(cfg)
                     !(1..=num_state_groups as u32).contains(&o.group_id)
                         || o.key.contains(&prompt.prefix_hashes[63])
                 })
-                .map(|o| o.key.clone())
+                .map(|o| o.key.to_string())
                 .collect(),
             calls: AtomicUsize::new(0),
             queried_keys: AtomicUsize::new(0),
@@ -353,7 +353,7 @@ result = ts.Scheduler(cfg)
                     (1..=num_state_groups as u32).contains(&o.group_id)
                         && o.key.contains(&prompt.prefix_hashes[799])
                 })
-                .map(|o| o.key.clone()),
+                .map(|o| o.key.to_string()),
         );
         let hit = storage::query_inventory(
             &complete,
@@ -389,7 +389,7 @@ result = ts.Scheduler(cfg)
             calls: AtomicUsize::new(0),
             queried_keys: AtomicUsize::new(0),
         };
-        assert!(partial.keys.remove(&missing));
+        assert!(partial.keys.remove(missing.as_str()));
         let hit = storage::query_inventory(
             &partial,
             partial_plan,
@@ -409,7 +409,7 @@ result = ts.Scheduler(cfg)
                 .objects
                 .iter()
                 .filter(|o| o.group_id != 0)
-                .map(|o| o.key.clone())
+                .map(|o| o.key.to_string())
                 .collect(),
             calls: AtomicUsize::new(0),
             queried_keys: AtomicUsize::new(0),
@@ -442,7 +442,7 @@ result = ts.Scheduler(cfg)
                             || o.group_id == 1
                             || o.key.contains(&prompt.prefix_hashes[63])
                     })
-                    .map(|o| o.key.clone())
+                    .map(|o| o.key.to_string())
                     .collect(),
                 calls: AtomicUsize::new(0),
                 queried_keys: AtomicUsize::new(0),
@@ -471,7 +471,7 @@ result = ts.Scheduler(cfg)
                         || o.rank != 7
                         || o.key.contains(&prompt.prefix_hashes[63])
                 })
-                .map(|o| o.key.clone())
+                .map(|o| o.key.to_string())
                 .collect(),
             calls: AtomicUsize::new(0),
             queried_keys: AtomicUsize::new(0),
@@ -502,7 +502,7 @@ result = ts.Scheduler(cfg)
             let plan = bounded.inventory(&prompt, "v1", "test", reused).unwrap();
             assert_eq!(plan.max_tokens, expected);
             let backend = QueryOnly {
-                keys: plan.objects.iter().map(|o| o.key.clone()).collect(),
+                keys: plan.objects.iter().map(|o| o.key.to_string()).collect(),
                 calls: AtomicUsize::new(0),
                 queried_keys: AtomicUsize::new(0),
             };
@@ -1879,8 +1879,8 @@ mod storage_restore {
             for object in candidate.objects.iter().filter(|object| object.slot >= 2) {
                 let address = 10_000 + object.slot as u64 * PAGE_BYTES;
                 arena.write(address, &vec![object.slot as u8 + 100; PAGE_BYTES as usize]);
-                objects.insert(object.key.clone(), (address, PAGE_BYTES));
-                expected_keys.push(object.key.clone());
+                objects.insert(object.key.to_string(), (address, PAGE_BYTES));
+                expected_keys.push(object.key.to_string());
             }
             let live = Arc::new(Mutex::new(0));
             let queries = Arc::new(Mutex::new(0));
@@ -2105,10 +2105,10 @@ mod storage_restore {
             for object in &candidate.objects {
                 let address = 10_000 + object.slot as u64 * PAGE_BYTES;
                 arena.write(address, &vec![object.slot as u8 + 1; PAGE_BYTES as usize]);
-                objects.insert(object.key.clone(), (address, PAGE_BYTES));
+                objects.insert(object.key.to_string(), (address, PAGE_BYTES));
             }
             if missing {
-                objects.remove(&candidate.objects[0].key);
+                objects.remove(candidate.objects[0].key.as_str());
             }
             let live = Arc::new(Mutex::new(0));
             let queries = Arc::new(Mutex::new(0));

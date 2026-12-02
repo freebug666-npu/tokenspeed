@@ -352,7 +352,7 @@ fn check_landing(hot: bool, missing: bool, fail_storage: bool, cross_layout: boo
         }
         let address = SOURCE + object.slot as u64 * PAGE_BYTES;
         arena.write(address, &vec![100 + object.slot as u8; PAGE_BYTES as usize]);
-        objects.insert(object.key.clone(), (address, PAGE_BYTES));
+        objects.insert(object.key.to_string(), (address, PAGE_BYTES));
     }
     let live = Arc::new(Mutex::new(0));
     let queries = Arc::new(Mutex::new(0));
