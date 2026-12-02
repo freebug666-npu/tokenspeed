@@ -940,10 +940,16 @@ std::optional<fsm::SchedulePrefillEvent> Scheduler::schedulePrefill(
             std::make_shared<CheckpointLifecycle>(checkpoint_stats_, coordinator_.NumStateGroups());
         cache_progress.state_checkpoint_blocks = std::move(admission->state_checkpoint_blocks);
     }
-    if (state_checkpoint > 0 && (ends_at_state_checkpoint ||
-                                 (progress.completed_pages && progress.completed_pages->state_checkpoint_pages > 0))) {
+    const std::int32_t published_checkpoint =
+        progress.completed_pages && progress.completed_pages->state_checkpoint_pages > 0
+            ? progress.completed_pages->state_checkpoint_pages * coordinator_.PrefixGranularity()
+            : (ends_at_state_checkpoint ? state_checkpoint : 0);
+    if (published_checkpoint > 0) {
+        // A preceding junction may have exported an earlier checkpoint while
+        // this chunk already plans the prompt's later target. Pin the state
+        // actually published, whose hash belongs to the completed prefix.
         cache_progress.retained_input_checkpoint =
-            coordinator_.RetainInputCheckpoint(cache_progress.prefix_hashes, state_checkpoint);
+            coordinator_.RetainInputCheckpoint(cache_progress.prefix_hashes, published_checkpoint);
     }
     return fsm::SchedulePrefillEvent{prefill_tokens, decode_reserve, config_.role == Role::kP};
 }

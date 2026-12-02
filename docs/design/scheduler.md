@@ -231,6 +231,11 @@ admission succeeds" in §2), so a failed admission still leaves the request
 unchanged. Previously published checkpoint holders are
 released after the in-place step, as they are after a successful admission.
 
+An input checkpoint holder pins the boundary actually published by the previous
+forward. A junction can export an earlier aligned checkpoint while the next
+chunk already targets a later one; retaining that later target would reference
+hashes outside the completed prefix.
+
 Two adjustments ride on top of the raw chunk size. Both are pure token
 arithmetic kept out of the planner: how a chunk is cut lives in
 `scheduler/operations/prefill_chunk.h` (`PrefillChunkTokens` is the one

@@ -2101,6 +2101,19 @@ protected:
     }
 };
 
+TEST_F(AlignedStorageCheckpointSuite, AJunctionRetainsTheCheckpointActuallyPublishedByThePreviousChunk) {
+    ResetWith(false);
+    Tick(1, /*allow_forward=*/true, /*allow_storage=*/false);
+    const auto cached = MakeTokens(40);
+    EXPECT_EQ(Turn("cached", cached), 0);
+    auto prompt = std::vector<std::int32_t>(cached.begin(), cached.begin() + 8);
+    prompt = Extend(prompt, 700, 14);
+    // Only KV matches at 8. The first chunk exports State@4 before the
+    // junction; the next chunk plans State@20, which is not published yet.
+    EXPECT_EQ(Turn("branched", prompt), 0);
+    EXPECT_EQ(Probe("continued", Extend(prompt, 900, 3)).prefix_tokens, 22);
+}
+
 TEST_F(AlignedStorageCheckpointSuite, PersistsAlignedStateAndKeepsTheExactTailLocally) {
     ResetWith(false);
     const auto tokens = MakeTokens(22);
