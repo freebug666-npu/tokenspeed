@@ -24,6 +24,7 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -575,11 +576,25 @@ StoragePrefixPlanView storage_plan_view(const tokenspeed::StoragePrefixPlan& pla
 StoragePrefixPlanView storage_query_objects_from_hashes(const tokenspeed::Scheduler& scheduler,
     rust::Slice<const std::int32_t> ids, rust::Slice<const rust::String> hashes, std::int32_t max_tokens) {
     std::vector<std::string> chain;
+    chain.reserve(hashes.size());
     for (const auto& hash : hashes) chain.emplace_back(hash);
-    auto out = storage_plan_view(scheduler.GetStorageQueryObjectsFromHashes({ids.data(), ids.size()}, chain, max_tokens));
-    for (const auto& point : scheduler.GetStorageCheckpointQueryObjectsFromHashes({ids.data(), ids.size()}, chain, max_tokens)) {
-        auto view = storage_plan_view(point);
-        out.checkpoints.push_back(StoragePrefixCheckpointView{view.max_tokens, std::move(view.objects)});
+    const auto [inventory, checkpoints] =
+        scheduler.GetStorageQueryObjectsFromHashes({ids.data(), ids.size()}, chain, max_tokens);
+    auto out = storage_plan_view(inventory);
+    std::unordered_map<tokenspeed::CacheKey, std::size_t, tokenspeed::CacheKeyHash> indices;
+    indices.reserve(inventory.objects.size());
+    for (std::size_t i = 0; i < inventory.objects.size(); ++i)
+        indices.insert_or_assign(inventory.objects[i].key, i);
+    out.checkpoints.reserve(checkpoints.size());
+    for (const auto& point : checkpoints) {
+        StoragePrefixCheckpointView view{point.max_tokens, {}};
+        view.object_indices.reserve(point.objects.size());
+        for (const auto& object : point.objects) {
+            const auto index = indices.find(object.key);
+            if (index == indices.end()) throw std::logic_error("checkpoint dependency absent from inventory");
+            view.object_indices.push_back(index->second);
+        }
+        out.checkpoints.push_back(std::move(view));
     }
     return out;
 }

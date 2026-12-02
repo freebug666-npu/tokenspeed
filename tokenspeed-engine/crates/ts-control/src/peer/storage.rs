@@ -437,7 +437,10 @@ fn combined_query<B: Backend>(
         request
     };
     let reply = backend.query_prefix(request, deadline)?;
-    let mut locations = HashMap::new();
+    if reply.objects.is_empty() {
+        return Ok(None);
+    }
+    let mut locations = HashMap::with_capacity(reply.objects.len());
     for (index, rows) in reply.objects {
         let object = request
             .objects
@@ -750,9 +753,7 @@ pub struct LookupContext {
     pub limits: Limits,
 }
 impl LookupContext {
-    /// Build one ordered inventory and use the native recovery matcher on results.
-    /// Start from the largest complete checkpoint. Missing dependencies enter
-    /// the same sparse inventory lazily, retaining already queried rows.
+    /// Build an ordered inventory and use the native recovery matcher on results.
     pub fn plan(
         &self,
         prompt: &super::wire::Prompt,
@@ -763,7 +764,7 @@ impl LookupContext {
         self.inventory(prompt, weight_version, prefix, reused)
     }
 
-    /// Enumerate sparse checkpoints only after the complete boundary misses.
+    /// Inventory Full KV and checkpoint dependencies for one Master query.
     pub fn inventory(
         &self,
         prompt: &super::wire::Prompt,
@@ -1048,21 +1049,6 @@ impl LookupContext {
             .enumerate()
             .map(|(i, h)| (h.as_str(), (i as i32 + 1) * grain))
             .collect();
-        let logical_indexes: HashMap<_, _> = metadata
-            .objects
-            .iter()
-            .enumerate()
-            .map(|(i, o)| {
-                (
-                    (
-                        o.key.group_id,
-                        o.key.content_hash.clone(),
-                        o.key.page_offset,
-                    ),
-                    i,
-                )
-            })
-            .collect();
         let mut request = offload::PrefixQuery {
             max_batch_objects: limits.max_query_keys,
             ..Default::default()
@@ -1142,16 +1128,8 @@ impl LookupContext {
                     continue;
                 }
                 let mut indices = Vec::new();
-                for object in &point.objects {
-                    let key = (
-                        object.key.group_id,
-                        object.key.content_hash.clone(),
-                        object.key.page_offset,
-                    );
-                    let index = logical_indexes.get(&key).ok_or_else(|| {
-                        Error("checkpoint dependency absent from inventory".into())
-                    })?;
-                    indices.extend(dependencies[*index].indices.iter().copied());
+                for &index in &point.object_indices {
+                    indices.extend(dependencies[index].indices.iter().copied());
                 }
                 indices.sort_unstable();
                 indices.dedup();

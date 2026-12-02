@@ -125,6 +125,7 @@ pub type QueryObserver = Arc<dyn Fn(&str, f64) + Send + Sync>;
 /// The separately loaded, SDK-compatible RPC bridge. No device resources.
 pub struct Client {
     call: Call,
+    prefix_call: Option<Call>,
     free: Free,
     observer: Mutex<Option<QueryObserver>>,
     query_key_limit: usize,
@@ -176,6 +177,10 @@ impl Client {
                 call: *library
                     .get(b"ts_mooncake_offload_call")
                     .map_err(|e| Error(e.to_string()))?,
+                prefix_call: library
+                    .get::<Call>(b"ts_mooncake_offload_prefix_call")
+                    .ok()
+                    .map(|call| *call),
                 free: *library
                     .get(b"ts_mooncake_offload_free")
                     .map_err(|e| Error(e.to_string()))?,
@@ -205,9 +210,32 @@ impl Client {
     }
 
     fn invoke<T: DeserializeOwned>(&self, endpoint: &str, request: Value) -> Result<T, Error> {
-        let (host, port) = if endpoint.starts_with("etcd://")
-            && matches!(request["mode"].as_str(), Some("query" | "prefix_query"))
-        {
+        let metadata = matches!(request["mode"].as_str(), Some("query" | "prefix_query"));
+        self.invoke_encoded(
+            endpoint,
+            metadata,
+            self.call,
+            request.to_string().into_bytes(),
+            |bytes| {
+                let value: Value =
+                    serde_json::from_slice(bytes).map_err(|e| Error(e.to_string()))?;
+                if let Some(error) = value.get("error").or_else(|| value.get("remote_error")) {
+                    return Err(Error(error.to_string()));
+                }
+                serde_json::from_value(value).map_err(|e| Error(e.to_string()))
+            },
+        )
+    }
+
+    fn invoke_encoded<T>(
+        &self,
+        endpoint: &str,
+        metadata: bool,
+        call: Call,
+        request: Vec<u8>,
+        decode: impl FnOnce(&[u8]) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let (host, port) = if metadata && endpoint.starts_with("etcd://") {
             (endpoint, "")
         } else {
             let (host, port) = endpoint
@@ -221,10 +249,10 @@ impl Client {
         let host = CString::new(host.trim_start_matches('[').trim_end_matches(']'))
             .map_err(|e| Error(e.to_string()))?;
         let port = CString::new(port).map_err(|e| Error(e.to_string()))?;
-        let request = CString::new(request.to_string()).map_err(|e| Error(e.to_string()))?;
+        let request = CString::new(request).map_err(|e| Error(e.to_string()))?;
         // SAFETY: every input outlives the synchronous call. The bridge returns
         // a NUL-terminated allocation freed once through its own allocator.
-        let response = unsafe { (self.call)(host.as_ptr(), port.as_ptr(), request.as_ptr()) };
+        let response = unsafe { call(host.as_ptr(), port.as_ptr(), request.as_ptr()) };
         if response.is_null() {
             return Err(Error("bridge allocation failed".into()));
         }
@@ -241,13 +269,7 @@ impl Client {
             ptr: response,
             client: self,
         };
-        let value: Value =
-            serde_json::from_slice(unsafe { CStr::from_ptr(response.ptr) }.to_bytes())
-                .map_err(|e| Error(e.to_string()))?;
-        if let Some(error) = value.get("error").or_else(|| value.get("remote_error")) {
-            return Err(Error(error.to_string()));
-        }
-        serde_json::from_value(value).map_err(|e| Error(e.to_string()))
+        decode(unsafe { CStr::from_ptr(response.ptr) }.to_bytes())
     }
 
     /// Only complete SSD locations, in input key order. A missing key or one
@@ -335,20 +357,62 @@ impl Client {
         if query.objects.len() > 262144 || query.layouts.is_empty() || query.layouts.len() > 16 {
             return Err(Error("invalid combined prefix query bounds".into()));
         }
+        #[derive(serde::Serialize)]
+        struct Request<'a> {
+            mode: &'static str,
+            tenant: &'a str,
+            objects: &'a [PrefixObject],
+            layouts: &'a [PrefixLayout],
+            max_batch_objects: usize,
+            timeout_ms: u64,
+        }
+        #[derive(Deserialize)]
+        struct Row {
+            index: usize,
+            ssd: Vec<Replica>,
+        }
         #[derive(Deserialize)]
         struct Reply {
-            objects: Vec<Value>,
+            objects: Vec<Row>,
             full_tokens: Vec<i32>,
             checkpoint_tokens: Vec<i32>,
             queried_objects: u64,
             protected_objects: u64,
             timing_seconds: std::collections::HashMap<String, f64>,
+            error: Option<Value>,
+            remote_error: Option<Value>,
         }
-        let reply: Reply = self.invoke(
+        let body = serde_json::to_vec(&Request {
+            mode: "prefix_query",
+            tenant,
+            objects: &query.objects,
+            layouts: &query.layouts,
+            max_batch_objects: query.max_batch_objects,
+            timeout_ms: timeout_ms(timeout)?,
+        })
+        .map_err(|e| Error(e.to_string()))?;
+        let reply: Reply = self.invoke_encoded(
             endpoint,
-            json!({"mode":"prefix_query", "tenant":tenant,
-            "objects":query.objects, "layouts":query.layouts, "max_batch_objects":query.max_batch_objects, "timeout_ms":timeout_ms(timeout)?}),
+            true,
+            self.prefix_call.unwrap_or(self.call),
+            body,
+            |bytes| {
+                serde_json::from_slice(bytes).map_err(|e| {
+                    let message = serde_json::from_slice::<Value>(bytes)
+                        .ok()
+                        .and_then(|value| {
+                            value
+                                .get("error")
+                                .or_else(|| value.get("remote_error"))
+                                .map(Value::to_string)
+                        });
+                    Error(message.unwrap_or_else(|| e.to_string()))
+                })
+            },
         )?;
+        if let Some(error) = reply.error.or(reply.remote_error) {
+            return Err(Error(error.to_string()));
+        }
         for stage in ["discovery", "connect", "rpc"] {
             if let Some(&seconds) = reply
                 .timing_seconds
@@ -384,28 +448,23 @@ impl Client {
         {
             return Err(Error("invalid prefix query accounting".into()));
         }
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = vec![false; query.objects.len()];
         let mut objects = Vec::with_capacity(reply.objects.len());
-        for row in reply.objects {
-            let index = row
-                .get("index")
-                .and_then(Value::as_u64)
-                .and_then(|n| usize::try_from(n).ok())
-                .filter(|&i| i < query.objects.len())
+        for Row { index, ssd } in reply.objects {
+            let seen = seen
+                .get_mut(index)
                 .ok_or_else(|| Error("invalid prefix object index".into()))?;
-            if !seen.insert(index) {
+            if std::mem::replace(seen, true) {
                 return Err(Error("duplicate prefix object index".into()));
             }
-            let mut values = query_rows(vec![row])?;
-            let replicas = values.pop().unwrap();
-            if replicas.is_empty()
-                || replicas
+            if ssd.is_empty()
+                || ssd
                     .iter()
-                    .any(|r| r.bytes != query.objects[index].size)
+                    .any(|r| r.endpoint.is_empty() || r.bytes != query.objects[index].size)
             {
                 return Err(Error("invalid protected prefix object".into()));
             }
-            objects.push((index, replicas));
+            objects.push((index, ssd));
         }
         Ok(PrefixResult {
             objects,
@@ -598,13 +657,21 @@ mod tests {
                 && input["layouts"][0]["page_size"] == 64
                 && input["layouts"][0]["checkpoints"][0]["position"] == 128;
             let index = if input["tenant"] == "bad-index" { 1 } else { 0 };
-            let row = json!({"index":index,"ssd":[{"endpoint":"provider","bytes":16,"generation":[1,2]}]});
+            let endpoint = if input["tenant"] == "empty-provider" {
+                ""
+            } else {
+                "provider"
+            };
+            let row =
+                json!({"index":index,"ssd":[{"endpoint":endpoint,"bytes":16,"generation":[1,2]}]});
             let objects = if input["tenant"] == "duplicate" {
                 vec![row.clone(), row]
             } else {
                 vec![row]
             };
-            let reply = if mode {
+            let reply = if input["tenant"] == "remote-error" {
+                json!({"remote_error":"deadline elapsed"})
+            } else if mode {
                 json!({"objects":objects,"full_tokens":[128],"checkpoint_tokens":[128],
                 "queried_objects":1,"protected_objects":1,"timing_seconds":{}})
             } else {
@@ -617,6 +684,7 @@ mod tests {
         }
         let client = Client {
             call: rpc,
+            prefix_call: Some(rpc),
             free,
             observer: Mutex::new(None),
             query_key_limit: 1024,
@@ -650,11 +718,20 @@ mod tests {
         assert_eq!(reply.objects[0].1[0].generation, [1, 2]);
         assert_eq!(reply.full_tokens, [128]);
         assert_eq!(reply.checkpoint_tokens, [128]);
-        for tenant in ["bad-index", "duplicate"] {
+        for tenant in ["bad-index", "duplicate", "empty-provider"] {
             assert!(client
                 .query_prefix("127.0.0.1:1234", tenant, &query, Duration::from_secs(1))
                 .is_err());
         }
+        let error = client
+            .query_prefix(
+                "127.0.0.1:1234",
+                "remote-error",
+                &query,
+                Duration::from_secs(1),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("deadline elapsed"));
     }
 
     #[test]
@@ -685,6 +762,7 @@ mod tests {
         let client = Client {
             prefix_query_supported: false,
             call: rpc,
+            prefix_call: None,
             free,
             observer: Mutex::new(None),
             query_key_limit: 1024,
@@ -719,6 +797,7 @@ mod tests {
             drop(unsafe { CString::from_raw(raw) });
         }
         let client = Arc::new(Client {
+            prefix_call: None,
             prefix_query_supported: false,
             call: release,
             free,

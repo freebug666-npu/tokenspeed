@@ -97,8 +97,7 @@ public:
     // The same complete dependency with logical slots for a direct Device
     // landing. Pure metadata: neither Host nor Device references are acquired.
     // Linear inventory: each history/window block once, plus checkpoint keys.
-    StoragePrefixPlan PrefixQueryObjects(const PromptPrefix& prompt) const;
-    std::vector<StoragePrefixPlan> CheckpointQueryObjects(const PromptPrefix& prompt) const;
+    std::pair<StoragePrefixPlan, std::vector<StoragePrefixPlan>> PrefixQueryInventory(const PromptPrefix& prompt) const;
     // Ordinary matcher over external availability; returns only nonlocal dependencies.
     StoragePrefixPlan ResumablePrefixObjects(const PromptPrefix& prompt, std::span<const CacheKey> hits,
                                              std::span<const std::uint64_t> sizes, std::uint64_t max_bytes) const;
@@ -127,6 +126,11 @@ public:
     PrefixProber::PrefixListing ListWithDisk(const PromptPrefix& prompt, std::span<const CacheKey> disk_hits) const;
 
 private:
+    StoragePrefixPlan PrefixQueryObjects(const PromptPrefix& prompt, std::span<const ContentHash> hashes,
+                                         std::int32_t floor) const;
+    std::vector<StoragePrefixPlan> CheckpointQueryObjects(const PromptPrefix& prompt,
+                                                          std::span<const ContentHash> hashes,
+                                                          std::int32_t floor) const;
     StorageReservation reserveStoragePrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
                                             std::size_t available, std::size_t limit, bool* exact_retry,
                                             const BlockPool* source_pool);

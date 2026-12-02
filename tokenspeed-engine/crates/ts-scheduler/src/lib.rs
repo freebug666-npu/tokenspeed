@@ -639,7 +639,8 @@ mod ffi {
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct StoragePrefixCheckpointView {
         max_tokens: i32,
-        objects: Vec<StoragePrefixObjectView>,
+        /// Indices into the same plan's logical object inventory.
+        object_indices: Vec<usize>,
     }
 
     /// Exact-boundary metadata, not a storage hit or a capacity reservation.

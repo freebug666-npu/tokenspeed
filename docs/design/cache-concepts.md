@@ -3615,6 +3615,11 @@ the requested minimum. The probe acquires no pages, changes no recency, and
 prepares no source buffers. It remains a snapshot: actual admission and source
 lookup revalidate before any transfer.
 
+The direct L3 query inventories aligned checkpoints only. Overlapping windows
+reuse local presence checks within the inventory, and recovery matching skips
+boundaries with an unavailable required State before computing the Full and
+window recovery ranges. Later requests check the live cache again.
+
 For a diagnostic replay, setting `TOKENSPEED_PREFIX_CACHE_DIAGNOSTICS` emits
 one `PrefixCacheDiagnostic` line per successful first admission. The snapshot
 is taken before admission can evict blocks and includes the request ID, actual

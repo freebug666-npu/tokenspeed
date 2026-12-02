@@ -139,28 +139,16 @@ StoragePrefixPlan Scheduler::GetStoragePrefixPlanFromHashes(std::span<const std:
         {.prefix_hashes = chain, .tokens = input, .max_tokens = max_prefix_tokens, .tail = std::nullopt}, max_keys);
 }
 
-StoragePrefixPlan Scheduler::GetStorageQueryObjectsFromHashes(std::span<const std::int32_t> tokens,
-                                                              std::span<const std::string> hashes,
-                                                              std::int32_t max_tokens) const {
-    const auto grain = coordinator_.PrefixGranularity();
-    if (max_tokens <= 0 || max_tokens % grain != 0 || static_cast<std::size_t>(max_tokens) > tokens.size() ||
-        static_cast<std::size_t>(max_tokens / grain) > hashes.size())
-        throw std::invalid_argument("invalid storage query inventory");
-    return coordinator_.Storage().PrefixQueryObjects({.prefix_hashes = hashes.first(max_tokens / grain),
-                                                      .tokens = tokens.first(max_tokens),
-                                                      .max_tokens = max_tokens,
-                                                      .tail = std::nullopt});
-}
-std::vector<StoragePrefixPlan> Scheduler::GetStorageCheckpointQueryObjectsFromHashes(
+std::pair<StoragePrefixPlan, std::vector<StoragePrefixPlan>> Scheduler::GetStorageQueryObjectsFromHashes(
     std::span<const std::int32_t> tokens, std::span<const std::string> hashes, std::int32_t max_tokens) const {
     const auto grain = coordinator_.PrefixGranularity();
     if (max_tokens <= 0 || max_tokens % grain != 0 || static_cast<std::size_t>(max_tokens) > tokens.size() ||
         static_cast<std::size_t>(max_tokens / grain) > hashes.size())
-        throw std::invalid_argument("invalid storage checkpoint inventory");
-    return coordinator_.Storage().CheckpointQueryObjects({.prefix_hashes = hashes.first(max_tokens / grain),
-                                                          .tokens = tokens.first(max_tokens),
-                                                          .max_tokens = max_tokens,
-                                                          .tail = std::nullopt});
+        throw std::invalid_argument("invalid storage query inventory");
+    return coordinator_.Storage().PrefixQueryInventory({.prefix_hashes = hashes.first(max_tokens / grain),
+                                                        .tokens = tokens.first(max_tokens),
+                                                        .max_tokens = max_tokens,
+                                                        .tail = std::nullopt});
 }
 
 StoragePrefixPlan Scheduler::GetResumableStorageObjectsFromHashes(
