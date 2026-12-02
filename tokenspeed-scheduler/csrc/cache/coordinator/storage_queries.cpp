@@ -19,6 +19,7 @@
 // SOFTWARE.
 
 #include "cache/coordinator/storage_queries.h"
+#include "core/profile_span.h"
 
 #include <algorithm>
 #include <array>
@@ -145,6 +146,7 @@ StoragePrefixPlan StorageQueries::SharedPrefixObjects(const PromptPrefix& prompt
 }
 
 StoragePrefixInventory StorageQueries::PrefixQueryInventory(const PromptPrefix& prompt) const {
+    ProfileSpan span{"StorageQueries::PrefixQueryInventory"};
     const auto page_size = store_.PrefixGranularity();
     if (prompt.max_tokens <= 0 || prompt.max_tokens % page_size != 0) return {};
     const auto pages = static_cast<std::size_t>(prompt.max_tokens / page_size);
@@ -161,6 +163,7 @@ StoragePrefixInventory StorageQueries::PrefixQueryInventory(const PromptPrefix& 
 
 StoragePrefixPlan StorageQueries::PrefixQueryObjects(const PromptPrefix& prompt, std::span<const ContentHash> hashes,
                                                      std::int32_t floor) const {
+    ProfileSpan span{"StorageQueries::PrefixQueryObjects"};
     StoragePrefixPlan out;
     std::vector<std::pair<std::int32_t, StoragePrefixObject>> ordered;
     const auto pages = prompt.max_tokens / store_.PrefixGranularity();
@@ -207,6 +210,7 @@ StoragePrefixPlan StorageQueries::PrefixQueryObjects(const PromptPrefix& prompt,
 std::vector<StoragePrefixCheckpoint> StorageQueries::CheckpointQueryIndices(
     const PromptPrefix& prompt, std::span<const ContentHash> hashes, std::int32_t floor,
     std::span<const StoragePrefixObject> inventory) const {
+    ProfileSpan span{"StorageQueries::CheckpointQueryIndices"};
     std::vector<StoragePrefixCheckpoint> result;
     const auto present = [&](const CacheKey& key) {
         const auto& index = store_.Groups()[key.group_id].Index();
@@ -267,6 +271,7 @@ std::vector<StoragePrefixCheckpoint> StorageQueries::CheckpointQueryIndices(
 StoragePrefixPlan StorageQueries::ResumablePrefixObjects(const PromptPrefix& prompt, std::span<const CacheKey> hits,
                                                          std::span<const std::uint64_t> sizes,
                                                          std::uint64_t max_bytes) const {
+    ProfileSpan span{"StorageQueries::ResumablePrefixObjects"};
     if (hits.size() != sizes.size()) throw std::invalid_argument("storage hit cost shape mismatch");
     std::unordered_map<CacheKey, std::uint64_t, CacheKeyHash> bytes;
     bytes.reserve(hits.size());

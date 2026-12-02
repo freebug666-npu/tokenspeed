@@ -500,10 +500,7 @@ result = ts.Scheduler(cfg)
         };
         for (reused, expected) in [(&[][..], 8192), (reused.as_slice(), 16384)] {
             let plan = bounded.inventory(&prompt, "v1", "test", reused).unwrap();
-            assert_eq!(
-                plan.fallback_tokens.values().map(|p| p.num_tokens).max(),
-                Some(expected)
-            );
+            assert_eq!(plan.max_tokens, expected);
             let backend = QueryOnly {
                 keys: plan.objects.iter().map(|o| o.key.clone()).collect(),
                 calls: AtomicUsize::new(0),
@@ -528,10 +525,7 @@ result = ts.Scheduler(cfg)
         };
         bounded.max_restore = long.max_tokens;
         let plan = bounded.inventory(&long, "v1", "test", &[]).unwrap();
-        assert_eq!(
-            plan.fallback_tokens.values().map(|p| p.num_tokens).max(),
-            Some(8192)
-        );
+        assert_eq!(plan.max_tokens, 8192);
         assert!(plan.objects.len() <= (num_state_groups + 2) * 64 * 8);
     }
 }

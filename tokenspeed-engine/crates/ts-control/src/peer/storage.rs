@@ -27,7 +27,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use ts_l3::{keys::object_key, layout::HostLayout};
@@ -231,7 +231,7 @@ pub struct LookupPlan {
     pub max_tokens: i32,
     /// Physical objects in logical prefix order, possibly shared across ranks.
     pub objects: Vec<Object>,
-    /// Source checkpoint objects; native inventories retain State only.
+    /// Checkpoint bounds for the legacy per-key query path.
     pub fallback_tokens: HashMap<String, Checkpoint>,
     /// Prefix-closed Full groups; sliding-window holes do not bound State search.
     pub full_history_groups: HashSet<u32>,
@@ -404,6 +404,7 @@ fn combined_query<B: Backend>(
     limits: Limits,
     deadline: std::time::Instant,
 ) -> Result<Option<Hit>, Error> {
+    let _span = ts_scheduler::profile::span("L3::query_inventory");
     // A caller may compose Peer coverage after inventory construction. Apply
     // it to this transaction without changing the immutable key indices.
     let reused_pages: HashSet<_> = reused.iter().map(|p| (p.group_id, p.slot)).collect();
@@ -412,11 +413,7 @@ fn combined_query<B: Backend>(
     } else {
         plan.objects
             .iter()
-            .filter(|o| {
-                o.slot >= 0
-                    && reused_pages.contains(&(o.group_id, o.slot))
-                    && !plan.fallback_tokens.contains_key(&o.key)
-            })
+            .filter(|o| o.slot >= 0 && reused_pages.contains(&(o.group_id, o.slot)))
             .map(|o| o.key.as_str())
             .collect()
     };
@@ -441,7 +438,19 @@ fn combined_query<B: Backend>(
     } else {
         request
     };
-    let reply = backend.query_prefix(request, deadline)?;
+    let started = Instant::now();
+    let reply = {
+        let _span = ts_scheduler::profile::span("L3::master_query");
+        backend.query_prefix(request, deadline)?
+    };
+    tracing::info!(
+        stage = "master_query",
+        wall_ms = started.elapsed().as_secs_f64() * 1000.,
+        objects = request.objects.len(),
+        layouts = request.layouts.len(),
+        returned_objects = reply.objects.len(),
+        "L3 query phase"
+    );
     if reply.objects.is_empty() {
         return Ok(None);
     }
@@ -790,11 +799,27 @@ impl LookupContext {
         if boundary <= 0 || self.layouts.is_empty() {
             return Ok(Vec::<PrefixPlan>::new().into());
         }
-        let metadata = self
-            .scheduler
-            .lock()
-            .storage_query_objects_from_hashes(&prompt.tokens, &prompt.prefix_hashes, boundary)
-            .map_err(|e| Error(e.to_string()))?;
+        let started = Instant::now();
+        let metadata = {
+            let waiting = ts_scheduler::profile::span("L3::inventory_lock");
+            let scheduler = self.scheduler.lock();
+            drop(waiting);
+            let locked = started.elapsed();
+            let exporting = ts_scheduler::profile::span("L3::inventory_export");
+            let result = scheduler
+                .storage_query_objects_from_hashes(&prompt.tokens, &prompt.prefix_hashes, boundary)
+                .map_err(|e| Error(e.to_string()));
+            drop(exporting);
+            drop(scheduler);
+            tracing::info!(
+                stage = "inventory_export",
+                wall_ms = started.elapsed().as_secs_f64() * 1000.,
+                lock_ms = locked.as_secs_f64() * 1000.,
+                tokens = boundary,
+                "L3 query phase"
+            );
+            result?
+        };
         self.plan_metadata(prompt, weight_version, prefix, reused, metadata)
     }
 
@@ -806,6 +831,8 @@ impl LookupContext {
         reused: &[ts_scheduler::PeerPageSlotView],
         mut metadata: ts_scheduler::StoragePrefixPlanView,
     ) -> Result<LookupPlan, Error> {
+        let started = Instant::now();
+        let _span = ts_scheduler::profile::span("L3::physical_inventory");
         let scheduler = &self.scheduler;
         let layouts = &self.layouts;
         let registered = &self.registered;
@@ -1070,8 +1097,15 @@ impl LookupContext {
         let mut object_indices = HashMap::new();
         let mut descriptions = Vec::new();
         let mut choices = Vec::<Vec<Dependencies>>::new();
-        let mut fallback_tokens = HashMap::new();
-        for (variant, source) in sources.iter().enumerate() {
+        for source in &sources {
+            let physical_count: usize = metadata
+                .objects
+                .iter()
+                .map(|o| source.physical[&o.key.group_id].len())
+                .sum();
+            request.objects.reserve(physical_count);
+            descriptions.reserve(physical_count);
+            object_indices.reserve(physical_count);
             let mut dependencies = Vec::with_capacity(metadata.objects.len());
             let mut full = BTreeMap::<i32, Vec<u32>>::new();
             for logical in &metadata.objects {
@@ -1083,6 +1117,7 @@ impl LookupContext {
                 let mut indices = Vec::new();
                 let mut bytes = 0u64;
                 if !supplied {
+                    indices.reserve_exact(source.physical[&group].len());
                     for &t in &source.physical[&group] {
                         let template = &source.groups[&group][t];
                         let identity = (
@@ -1117,16 +1152,6 @@ impl LookupContext {
                             .checked_add(template.object.bytes)
                             .ok_or_else(|| Error("prefix cost overflow".into()))?;
                         indices.push(index);
-                        if is_state {
-                            fallback_tokens.insert(
-                                request.objects[index as usize].key.clone(),
-                                Checkpoint {
-                                    num_tokens: boundaries[logical.key.content_hash.as_str()],
-                                    layout: variant,
-                                    family: t,
-                                },
-                            );
-                        }
                     }
                 }
                 if is_full && !supplied {
@@ -1172,13 +1197,26 @@ impl LookupContext {
         metadata.checkpoints.clear();
         let prompt = prompt.clone();
         let resolver = scheduler.clone();
+        tracing::info!(
+            stage = "physical_inventory",
+            wall_ms = started.elapsed().as_secs_f64() * 1000.,
+            logical_objects = metadata.objects.len(),
+            physical_objects = request.objects.len(),
+            layouts = request.layouts.len(),
+            checkpoint_candidates = request
+                .layouts
+                .iter()
+                .map(|l| l.checkpoints.len())
+                .sum::<usize>(),
+            "L3 query phase"
+        );
         Ok(LookupPlan {
             request: Some(request),
             recovery: None,
             history: None,
             max_tokens: boundary,
             objects: descriptions,
-            fallback_tokens,
+            fallback_tokens: HashMap::new(),
             full_history_groups,
             resolve: Arc::new(move |inventory, available, reused| {
                 let reused: HashSet<_> = reused.iter().map(|p| (p.group_id, p.slot)).collect();
@@ -1200,17 +1238,34 @@ impl LookupContext {
                             costs.push(if supplied { 0 } else { dep.bytes });
                         }
                     }
-                    let matched = resolver
-                        .lock()
-                        .resumable_storage_objects_with_budget(
-                            &prompt.tokens,
-                            &prompt.prefix_hashes,
-                            boundary,
-                            &hits,
-                            &costs,
-                            limits.max_prepare_bytes,
-                        )
-                        .map_err(|e| Error(e.to_string()))?;
+                    let match_started = Instant::now();
+                    let matched = {
+                        let waiting = ts_scheduler::profile::span("L3::match_lock");
+                        let scheduler = resolver.lock();
+                        drop(waiting);
+                        let lock_time = match_started.elapsed();
+                        let matching = ts_scheduler::profile::span("L3::match");
+                        let result = scheduler
+                            .resumable_storage_objects_with_budget(
+                                &prompt.tokens,
+                                &prompt.prefix_hashes,
+                                boundary,
+                                &hits,
+                                &costs,
+                                limits.max_prepare_bytes,
+                            )
+                            .map_err(|e| Error(e.to_string()));
+                        drop(matching);
+                        drop(scheduler);
+                        tracing::info!(
+                            stage = "native_match",
+                            wall_ms = match_started.elapsed().as_secs_f64() * 1000.,
+                            lock_ms = lock_time.as_secs_f64() * 1000.,
+                            variant,
+                            "L3 query phase"
+                        );
+                        result?
+                    };
                     if matched.max_tokens <= best.as_ref().map_or(0, |p| p.num_tokens) {
                         continue;
                     }

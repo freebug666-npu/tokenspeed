@@ -517,10 +517,16 @@ impl Client {
             max_batch_objects: usize,
             timeout_ms: u64,
         }
+        let encode_started = std::time::Instant::now();
+        let mut encode_seconds = 0.;
+        let mut adapter_seconds = 0.;
+        let mut decode_seconds = 0.;
         let reply = if let Some(call) = self.prefix_binary {
             let (host, port) = endpoint_parts(endpoint, true)?;
             let request = encode_prefix_request(query, tenant, timeout)?;
+            encode_seconds = encode_started.elapsed().as_secs_f64();
             let mut size = 0;
+            let call_started = std::time::Instant::now();
             // SAFETY: the SDK consumes these buffers synchronously. It returns
             // one allocation and its readable length, released via `free`.
             let ptr = unsafe {
@@ -533,14 +539,18 @@ impl Client {
                 )
             };
             let response = Response::new(ptr, self)?;
+            adapter_seconds = call_started.elapsed().as_secs_f64();
             if size > 128 * 1024 * 1024 {
                 return Err(Error("oversized prefix binary response".into()));
             }
             // SAFETY: `response` owns the SDK's `size` readable bytes.
-            decode_prefix_reply(
+            let decode_started = std::time::Instant::now();
+            let result = decode_prefix_reply(
                 unsafe { std::slice::from_raw_parts(response.ptr.cast(), size) },
                 query.objects.len(),
-            )?
+            )?;
+            decode_seconds = decode_started.elapsed().as_secs_f64();
+            result
         } else {
             let body = serde_json::to_vec(&Request {
                 mode: "prefix_query",
@@ -574,6 +584,13 @@ impl Client {
         };
         if let Some(error) = reply.error.or(reply.remote_error) {
             return Err(Error(error.to_string()));
+        }
+        if self.prefix_binary.is_some() {
+            if let Some(observer) = self.observer.lock().unwrap().as_ref() {
+                observer("encode", encode_seconds);
+                observer("adapter", adapter_seconds);
+                observer("decode", decode_seconds);
+            }
         }
         for stage in ["discovery", "connect", "rpc"] {
             if let Some(&seconds) = reply

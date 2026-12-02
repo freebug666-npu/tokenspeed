@@ -180,6 +180,12 @@ impl Settings {
                 layout
             })
             .collect();
+        tracing::info!(
+            members,
+            page_size = self.grain,
+            groups = ?self.l3.layout.groups,
+            "L3 lookup source geometry"
+        );
         let namespace = self.l3.namespace.clone();
         let grain = self.grain;
         let local_scheduler = scheduler.clone();

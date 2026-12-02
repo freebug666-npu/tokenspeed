@@ -3624,6 +3624,12 @@ The Mooncake SDK can exchange the combined prefix request and response with
 TokenSpeed through a versioned binary entry point. The JSON entry points remain
 available on older SDKs and the Master uses the same RPC and lease checks.
 
+Direct L3 lookup phases carry the reader lease and token bound in the log.
+Inventory export and native matching report lock wait separately from their
+total duration. SDK encoding, adapter work and decoding have separate phase
+records. The same operations appear as host spans in the existing profiler.
+This lets full-query latency be compared with Master RPC latency under traffic.
+
 For a diagnostic replay, setting `TOKENSPEED_PREFIX_CACHE_DIAGNOSTICS` emits
 one `PrefixCacheDiagnostic` line per successful first admission. The snapshot
 is taken before admission can evict blocks and includes the request ID, actual

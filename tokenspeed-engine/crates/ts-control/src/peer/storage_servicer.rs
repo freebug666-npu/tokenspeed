@@ -464,7 +464,15 @@ impl Service {
                                 let stage = match stage {
                                     "discovery" => "l3_discovery",
                                     "connect" => "l3_connect",
-                                    _ => "l3_rpc",
+                                    "rpc" => "l3_rpc",
+                                    _ => {
+                                        tracing::info!(
+                                            stage,
+                                            wall_ms = seconds * 1000.,
+                                            "L3 SDK phase"
+                                        );
+                                        return;
+                                    }
                                 };
                                 metrics.stage(stage, "ok", seconds);
                             }) as ts_mooncake::offload::QueryObserver
@@ -618,9 +626,27 @@ fn handle<B: Backend>(
                 };
                 return answer(settings, lease, PeerAnswerKind::Lookup, boundary, false);
             }
+            let _trace = tracing::info_span!(
+                "L3Lookup",
+                reader = %lease.reader,
+                lease_id = lease.id,
+                tokens = prompt.max_tokens,
+            )
+            .entered();
+            let _span = ts_scheduler::profile::span("L3::lookup");
             let query_started = Instant::now();
             let queried = (|| {
-                let local = local_prefix(&prompt)?;
+                let started = Instant::now();
+                let local = {
+                    let _span = ts_scheduler::profile::span("L3::local_prefix");
+                    local_prefix(&prompt)?
+                };
+                tracing::info!(
+                    stage = "local_prefix",
+                    wall_ms = started.elapsed().as_secs_f64() * 1000.,
+                    local_tokens = local,
+                    "L3 query phase"
+                );
                 if local < 0 || local > prompt.max_tokens {
                     return Err(Error("invalid local prefix".into()));
                 }
@@ -663,6 +689,16 @@ fn handle<B: Backend>(
                 }
                 Ok(Some(hit))
             })();
+            tracing::info!(
+                stage = "complete",
+                wall_ms = query_started.elapsed().as_secs_f64() * 1000.,
+                restored_tokens = queried
+                    .as_ref()
+                    .ok()
+                    .and_then(|hit| hit.as_ref())
+                    .map_or(0, |hit| hit.num_tokens()),
+                "L3 query phase"
+            );
             if let Some(metrics) = metrics {
                 let outcome = match &queried {
                     Ok(Some(_)) => "hit",
