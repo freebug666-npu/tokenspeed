@@ -1832,7 +1832,31 @@ mod storage_restore {
                 decisions: Vec::new(),
                 landed: Vec::new(),
             };
-            reader.enable_logical_metrics();
+            let metrics_dir = std::env::temp_dir().join(format!(
+                "ts-l3-restore-{}-{}-{background}-{fail_storage}-{fail_hot}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&metrics_dir).unwrap();
+            let exporter = ts_metrics::Exporter::new(&ts_metrics::MetricsConfig {
+                prometheus_dir: Some(metrics_dir.clone()),
+                relay_endpoint: None,
+            })
+            .unwrap();
+            reader.peer.set_metrics(
+                Some(Arc::new(ts_metrics::PeerMetrics::new(
+                    &exporter,
+                    &ts_metrics::EngineLabels {
+                        model_name: "test".into(),
+                        app_key: String::new(),
+                        dp_rank: 0,
+                    },
+                ))),
+                None,
+            );
             let layout = HostLayout {
                 groups: vec![GroupLayout {
                     packing: 1,
@@ -1986,6 +2010,63 @@ mod storage_restore {
             assert_eq!(reader.peer.num_landings(), 0);
             holder.round();
             assert_eq!(holder.scheduler.lock().peer_stats().pinned_blocks, 0);
+            let output = std::process::Command::new(std::env::var("PYO3_PYTHON").unwrap_or_else(|_| "python3".into()))
+                .args(["-c", "import sys;from prometheus_client import CollectorRegistry,generate_latest,multiprocess;r=CollectorRegistry();multiprocess.MultiProcessCollector(r,path=sys.argv[1]);print(generate_latest(r).decode())"])
+                .arg(&metrics_dir).output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let text = String::from_utf8(output.stdout).unwrap();
+            let sum = |name: &str, label: Option<&str>| -> f64 {
+                text.lines()
+                    .filter(|line| {
+                        line.starts_with(&format!("{name}{{"))
+                            && label.is_none_or(|x| line.contains(x))
+                    })
+                    .map(|line| {
+                        line.split_whitespace()
+                            .last()
+                            .unwrap()
+                            .parse::<f64>()
+                            .unwrap()
+                    })
+                    .sum()
+            };
+            assert_eq!(
+                sum("tokenspeed:l3_restored_tokens_sum", None),
+                if failed { 0.0 } else { (6 * PAGE) as f64 },
+                "{text}"
+            );
+            assert_eq!(
+                sum("tokenspeed:l3_restored_tokens_count", None),
+                if failed { 0.0 } else { 1.0 },
+                "{text}"
+            );
+            let restore_count: f64 = text
+                .lines()
+                .filter(|line| {
+                    line.starts_with("tokenspeed:peer_stage_seconds_count{")
+                        && line.contains("stage=\"l3_restore\"")
+                        && line.contains(if failed {
+                            "outcome=\"failed\""
+                        } else {
+                            "outcome=\"ok\""
+                        })
+                })
+                .map(|line| {
+                    line.split_whitespace()
+                        .last()
+                        .unwrap()
+                        .parse::<f64>()
+                        .unwrap()
+                })
+                .sum();
+            assert_eq!(restore_count, 1.0, "{text}");
+            drop(reader);
+            drop(exporter);
+            std::fs::remove_dir_all(&metrics_dir).unwrap();
         }
     }
 

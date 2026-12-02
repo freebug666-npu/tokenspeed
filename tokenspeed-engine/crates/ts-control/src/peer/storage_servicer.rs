@@ -278,7 +278,6 @@ impl<B: Backend> Shared<B> {
             }
             slot.credit = Some(ReadCredit(self.active.clone()));
         }
-        let started = Instant::now();
         let metrics = self.metrics.lock().unwrap().clone();
         let reply = handle(
             command,
@@ -297,11 +296,6 @@ impl<B: Backend> Shared<B> {
             .any(|r| matches!(r.state, State::Reading(_)))
         {
             slot.credit = None;
-        }
-        if lookup {
-            if let Some(metrics) = self.metrics.lock().unwrap().as_ref() {
-                metrics.stage("l3_query", "completed", started.elapsed().as_secs_f64());
-            }
         }
         if lookup && self.cancelled.lock().unwrap().contains_key(&lease) {
             return None;
@@ -624,6 +618,7 @@ fn handle<B: Backend>(
                 };
                 return answer(settings, lease, PeerAnswerKind::Lookup, boundary, false);
             }
+            let query_started = Instant::now();
             let queried = (|| {
                 let local = local_prefix(&prompt)?;
                 if local < 0 || local > prompt.max_tokens {
@@ -668,6 +663,14 @@ fn handle<B: Backend>(
                 }
                 Ok(Some(hit))
             })();
+            if let Some(metrics) = metrics {
+                let outcome = match &queried {
+                    Ok(Some(_)) => "hit",
+                    Ok(None) => "miss",
+                    Err(_) => "error",
+                };
+                metrics.stage("l3_query", outcome, query_started.elapsed().as_secs_f64());
+            }
             let boundary = match queried {
                 Ok(Some(hit)) => {
                     let boundary = hit.num_tokens();

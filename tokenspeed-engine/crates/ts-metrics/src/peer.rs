@@ -77,6 +77,7 @@ pub struct PeerMetrics {
     app: String,
     dp: String,
     consumed: Metric,
+    restored_tokens: Metric,
     error: Metric,
     stage: Metric,
     remaining: Metric,
@@ -109,6 +110,12 @@ impl PeerMetrics {
                 exporter,
                 "tokenspeed:peer_consumed_tokens",
                 "Remote-only prefix tokens used by a committed prefill, per hinted request including misses.",
+                base, TOKENS,
+            ),
+            restored_tokens: Metric::histogram(
+                exporter,
+                "tokenspeed:l3_restored_tokens",
+                "Additional prefix tokens made reusable by a successful L3 landing, excluding local and hot Peer coverage, counted once per logical request.",
                 base, TOKENS,
             ),
             error: Metric::histogram(
@@ -204,6 +211,18 @@ impl PeerMetrics {
     pub fn stage(&self, stage: &str, outcome: &str, seconds: f64) {
         self.stage
             .observe(&[&self.model, &self.app, &self.dp, stage, outcome], seconds);
+    }
+    /// One settled logical recovery, after every contributing source retired.
+    pub fn storage_restore(&self, tokens: u64, seconds: f64, complete: bool) {
+        self.stage(
+            "l3_restore",
+            if complete { "ok" } else { "failed" },
+            seconds,
+        );
+        if complete {
+            self.restored_tokens
+                .observe(&[&self.model, &self.app, &self.dp], tokens as f64);
+        }
     }
     /// Actual hard pin eviction or release in the native scheduler clock.
     pub fn pin(&self, held_us: i64, remaining_us: i64, expired: bool) {

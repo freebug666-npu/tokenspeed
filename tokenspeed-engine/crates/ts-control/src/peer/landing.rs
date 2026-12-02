@@ -237,6 +237,10 @@ impl Landing {
         self.failure
     }
 
+    pub(super) fn started_us(&self) -> i64 {
+        self.started_us
+    }
+
     pub(super) fn phase_started_us(&self) -> i64 {
         self.phase_us
     }

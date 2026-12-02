@@ -887,6 +887,36 @@ impl Protocol {
                 let landing = &self.landings[key];
                 landing.done() == Some(landing.fetch().end_tokens)
             });
+            if self.member == 0 {
+                let storage: Vec<_> = keys
+                    .iter()
+                    .map(|key| &self.landings[key])
+                    .filter(|landing| landing.fetch().holder.starts_with("l3@"))
+                    .collect();
+                if let Some(started_us) = storage.iter().map(|l| l.started_us()).min() {
+                    // A combined landing's storage fetch still names the entire
+                    // target boundary. The hot operation supplies its prefix;
+                    // count only the extra reusable span, once across all ranks.
+                    let hot_end = keys
+                        .iter()
+                        .map(|key| &self.landings[key])
+                        .filter(|l| !l.fetch().holder.starts_with("l3@"))
+                        .map(|l| l.fetch().end_tokens)
+                        .max()
+                        .unwrap_or(begin);
+                    let restored_tokens = if complete {
+                        end.saturating_sub(hot_end.max(begin)).max(0) as u64
+                    } else {
+                        0
+                    };
+                    let finished_us = storage.iter().map(|l| l.phase_started_us()).max().unwrap();
+                    let seconds = finished_us.saturating_sub(started_us).max(0) as f64 / 1e6;
+                    if let Some(metrics) = &self.metrics {
+                        metrics.storage_restore(restored_tokens, seconds, complete);
+                    }
+                    tracing::info!(event="ts_l3_restore_finished", rid=%request, restored_tokens, elapsed_s=seconds, success=complete);
+                }
+            }
             let num_tokens = if complete { end } else { begin };
             tracing::debug!(request, num_tokens, "peer landing done");
             if self.metrics.is_some() && self.member == 0 && complete {

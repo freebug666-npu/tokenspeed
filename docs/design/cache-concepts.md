@@ -30,6 +30,16 @@ The caller still applies the native matcher to current local/Peer coverage and
 checks complete rank and resource dependencies before admission. There is no
 client-side progressive probing or per-candidate retry in this path.
 
+Storage query timing distinguishes queue residence, whole-query work, planning,
+Master RPC, and final metadata matching, with hit/miss/error outcomes. A query hit
+is a feasible plan, not proof of a completed read. Logical recovery metrics are
+emitted once by member zero after every source in the admitted group retires
+successfully. The recovered token span excludes the local prefix and any hot
+Peer prefix in a combined landing; it is not multiplied by cache groups or TP
+shards. Failed or cancelled groups contribute no successful recovered tokens.
+The storage recovery duration covers its preparation, transfer and release
+confirmation, separately from lookup and from a concurrent hot Peer transfer.
+
 The native inventory exports checkpoint-only requirements without repeating
 Full history at every candidate. Locally resident objects and confirmed Peer
 pages are omitted; late composition of Peer pages updates dependency references
