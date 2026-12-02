@@ -139,8 +139,9 @@ StoragePrefixPlan Scheduler::GetStoragePrefixPlanFromHashes(std::span<const std:
         {.prefix_hashes = chain, .tokens = input, .max_tokens = max_prefix_tokens, .tail = std::nullopt}, max_keys);
 }
 
-std::pair<StoragePrefixPlan, std::vector<StoragePrefixPlan>> Scheduler::GetStorageQueryObjectsFromHashes(
-    std::span<const std::int32_t> tokens, std::span<const std::string> hashes, std::int32_t max_tokens) const {
+StoragePrefixInventory Scheduler::GetStorageQueryObjectsFromHashes(std::span<const std::int32_t> tokens,
+                                                                   std::span<const std::string> hashes,
+                                                                   std::int32_t max_tokens) const {
     const auto grain = coordinator_.PrefixGranularity();
     if (max_tokens <= 0 || max_tokens % grain != 0 || static_cast<std::size_t>(max_tokens) > tokens.size() ||
         static_cast<std::size_t>(max_tokens / grain) > hashes.size())

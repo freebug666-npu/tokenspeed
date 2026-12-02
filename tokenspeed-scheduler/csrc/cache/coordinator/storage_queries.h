@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "cache/coordinator/admission_types.h"
@@ -73,6 +74,11 @@ struct StoragePrefixPlan {
     // the complete dependency exceeds the caller's key budget.
     std::int32_t max_tokens{0};
 };
+struct StoragePrefixCheckpoint {
+    std::int32_t max_tokens;
+    std::vector<std::size_t> object_indices;
+};
+using StoragePrefixInventory = std::pair<StoragePrefixPlan, std::vector<StoragePrefixCheckpoint>>;
 
 class StorageQueries {
 public:
@@ -97,7 +103,7 @@ public:
     // The same complete dependency with logical slots for a direct Device
     // landing. Pure metadata: neither Host nor Device references are acquired.
     // Linear inventory: each history/window block once, plus checkpoint keys.
-    std::pair<StoragePrefixPlan, std::vector<StoragePrefixPlan>> PrefixQueryInventory(const PromptPrefix& prompt) const;
+    StoragePrefixInventory PrefixQueryInventory(const PromptPrefix& prompt) const;
     // Ordinary matcher over external availability; returns only nonlocal dependencies.
     StoragePrefixPlan ResumablePrefixObjects(const PromptPrefix& prompt, std::span<const CacheKey> hits,
                                              std::span<const std::uint64_t> sizes, std::uint64_t max_bytes) const;
@@ -128,9 +134,9 @@ public:
 private:
     StoragePrefixPlan PrefixQueryObjects(const PromptPrefix& prompt, std::span<const ContentHash> hashes,
                                          std::int32_t floor) const;
-    std::vector<StoragePrefixPlan> CheckpointQueryObjects(const PromptPrefix& prompt,
-                                                          std::span<const ContentHash> hashes,
-                                                          std::int32_t floor) const;
+    std::vector<StoragePrefixCheckpoint> CheckpointQueryIndices(const PromptPrefix& prompt,
+                                                                std::span<const ContentHash> hashes, std::int32_t floor,
+                                                                std::span<const StoragePrefixObject> inventory) const;
     StorageReservation reserveStoragePrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
                                             std::size_t available, std::size_t limit, bool* exact_retry,
                                             const BlockPool* source_pool);

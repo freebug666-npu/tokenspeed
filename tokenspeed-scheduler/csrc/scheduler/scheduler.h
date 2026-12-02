@@ -260,8 +260,9 @@ public:
     StoragePrefixPlan GetStoragePrefixPlanFromHashes(std::span<const std::int32_t> tokens,
                                                      std::span<const std::string> hashes,
                                                      std::int32_t max_prefix_tokens, std::size_t max_keys) const;
-    std::pair<StoragePrefixPlan, std::vector<StoragePrefixPlan>> GetStorageQueryObjectsFromHashes(
-        std::span<const std::int32_t> tokens, std::span<const std::string> hashes, std::int32_t max_tokens) const;
+    StoragePrefixInventory GetStorageQueryObjectsFromHashes(std::span<const std::int32_t> tokens,
+                                                            std::span<const std::string> hashes,
+                                                            std::int32_t max_tokens) const;
     StoragePrefixPlan GetResumableStorageObjectsFromHashes(std::span<const std::int32_t> tokens,
                                                            std::span<const std::string> hashes, std::int32_t max_tokens,
                                                            std::span<const CacheKey> hits,

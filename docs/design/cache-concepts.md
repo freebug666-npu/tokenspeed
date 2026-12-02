@@ -3616,7 +3616,7 @@ prepares no source buffers. It remains a snapshot: actual admission and source
 lookup revalidate before any transfer.
 
 The direct L3 query inventories aligned checkpoints only. Overlapping windows
-reuse local presence checks within the inventory, and recovery matching skips
+reference the same inventory entries, and recovery matching skips
 boundaries with an unavailable required State before computing the Full and
 window recovery ranges. Later requests check the live cache again.
 

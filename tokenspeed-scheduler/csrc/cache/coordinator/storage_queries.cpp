@@ -144,8 +144,7 @@ StoragePrefixPlan StorageQueries::SharedPrefixObjects(const PromptPrefix& prompt
     return result;
 }
 
-std::pair<StoragePrefixPlan, std::vector<StoragePrefixPlan>> StorageQueries::PrefixQueryInventory(
-    const PromptPrefix& prompt) const {
+StoragePrefixInventory StorageQueries::PrefixQueryInventory(const PromptPrefix& prompt) const {
     const auto page_size = store_.PrefixGranularity();
     if (prompt.max_tokens <= 0 || prompt.max_tokens % page_size != 0) return {};
     const auto pages = static_cast<std::size_t>(prompt.max_tokens / page_size);
@@ -155,7 +154,9 @@ std::pair<StoragePrefixPlan, std::vector<StoragePrefixPlan>> StorageQueries::Pre
     std::vector<ContentHash> hashes;
     hashes.reserve(pages);
     for (const auto& hash : prompt.prefix_hashes.first(pages)) hashes.emplace_back(hash);
-    return {PrefixQueryObjects(prompt, hashes, floor), CheckpointQueryObjects(prompt, hashes, floor)};
+    auto inventory = PrefixQueryObjects(prompt, hashes, floor);
+    auto checkpoints = CheckpointQueryIndices(prompt, hashes, floor, inventory.objects);
+    return {std::move(inventory), std::move(checkpoints)};
 }
 
 StoragePrefixPlan StorageQueries::PrefixQueryObjects(const PromptPrefix& prompt, std::span<const ContentHash> hashes,
@@ -203,29 +204,36 @@ StoragePrefixPlan StorageQueries::PrefixQueryObjects(const PromptPrefix& prompt,
     return out;
 }
 
-std::vector<StoragePrefixPlan> StorageQueries::CheckpointQueryObjects(const PromptPrefix& prompt,
-                                                                      std::span<const ContentHash> hashes,
-                                                                      std::int32_t floor) const {
-    std::vector<StoragePrefixPlan> result;
+std::vector<StoragePrefixCheckpoint> StorageQueries::CheckpointQueryIndices(
+    const PromptPrefix& prompt, std::span<const ContentHash> hashes, std::int32_t floor,
+    std::span<const StoragePrefixObject> inventory) const {
+    std::vector<StoragePrefixCheckpoint> result;
     const auto present = [&](const CacheKey& key) {
         const auto& index = store_.Groups()[key.group_id].Index();
         return index.Contains(store_.DevicePool(), key) ||
                (store_.HostPool() && index.Contains(*store_.HostPool(), key));
     };
-    // Export checkpoint-only dependencies once. Full-history pages are a
-    // separate linear inventory, never repeated for every candidate State.
-    // This RPC only exports complete pages. Decode each hash and look up each
-    // sliding-window key once, even when many checkpoints share that key.
+    // Refer directly to the inventory. A window block absent from the
+    // inventory was already available in Device or Host when it was built.
     const auto page_size = store_.PrefixGranularity();
-    std::vector<std::vector<std::optional<bool>>> window_presence(store_.Groups().size());
+    constexpr auto missing = std::numeric_limits<std::size_t>::max();
+    std::vector<std::vector<std::size_t>> window_indices(store_.Groups().size());
     for (const auto i : store_.MatchOrder()) {
         if (!store_.GroupIsState(i) && !store_.Groups()[i].Matcher().IsPrefixClosed())
-            window_presence[i].resize(prompt.max_tokens / store_.Geometry()[i].BlockGranularity());
+            window_indices[i].resize(prompt.max_tokens / store_.Geometry()[i].BlockGranularity(), missing);
+    }
+    std::unordered_map<CacheKey, std::size_t, CacheKeyHash> state_indices;
+    for (std::size_t i = 0; i < inventory.size(); ++i) {
+        const auto& object = inventory[i];
+        const auto group = object.key.group_id;
+        if (!window_indices[group].empty())
+            window_indices[group][object.slot] = i;
+        else if (store_.GroupIsState(group) && !present(object.key))
+            state_indices.insert_or_assign(object.key, i);
     }
     for (auto full = prompt.max_tokens; full > floor; full -= page_size) {
         if (full % store_.CheckpointGranularity() != 0) continue;
-        StoragePrefixPlan point;
-        point.max_tokens = full;
+        StoragePrefixCheckpoint point{full, {}};
         bool aligned = true;
         for (const auto i : store_.MatchOrder()) {
             const auto& group = store_.Groups()[i];
@@ -235,20 +243,16 @@ std::vector<StoragePrefixPlan> StorageQueries::CheckpointQueryObjects(const Prom
                     break;
                 }
                 const CacheKey key{.group_id = group.Id(), .content_hash = hashes[full / page_size - 1]};
-                if (!present(key)) point.objects.push_back({key, kPeerStateSlot});
-            } else if (!group.Matcher().IsPrefixClosed()) {
+                const auto index = state_indices.find(key);
+                if (index != state_indices.end()) point.object_indices.push_back(index->second);
+            } else if (!window_indices[i].empty()) {
                 const auto grain = store_.Geometry()[i].BlockGranularity();
-                const auto per_page = page_size / grain;
                 const auto window = store_.SlidingWindowBlocks(static_cast<std::int32_t>(i), full);
                 const auto sink = store_.SinkBlocksBelow(static_cast<std::int32_t>(i), window);
                 const auto add_range = [&](std::int32_t first, std::int32_t end) {
                     for (auto block = first; block < end; ++block) {
-                        const CacheKey key{.group_id = group.Id(),
-                                           .content_hash = hashes[block / per_page],
-                                           .page_offset = block % per_page};
-                        auto& cached = window_presence[i][block];
-                        if (!cached.has_value()) cached = present(key);
-                        if (!*cached) point.objects.push_back({key, block});
+                        const auto index = window_indices[i][block];
+                        if (index != missing) point.object_indices.push_back(index);
                     }
                 };
                 add_range(sink.first, std::min(sink.past_end, full / grain));

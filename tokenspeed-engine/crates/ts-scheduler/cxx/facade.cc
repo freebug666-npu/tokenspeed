@@ -569,6 +569,7 @@ namespace {
 StoragePrefixPlanView storage_plan_view(const tokenspeed::StoragePrefixPlan& plan) {
     StoragePrefixPlanView out;
     out.max_tokens = plan.max_tokens;
+    out.objects.reserve(plan.objects.size());
     for (const auto& object : plan.objects) out.objects.push_back(StoragePrefixObjectView{StorageKeyView{object.key.group_id, rust::String(object.key.content_hash.ToString()), object.key.page_offset}, object.slot});
     return out;
 }
@@ -581,19 +582,11 @@ StoragePrefixPlanView storage_query_objects_from_hashes(const tokenspeed::Schedu
     const auto [inventory, checkpoints] =
         scheduler.GetStorageQueryObjectsFromHashes({ids.data(), ids.size()}, chain, max_tokens);
     auto out = storage_plan_view(inventory);
-    std::unordered_map<tokenspeed::CacheKey, std::size_t, tokenspeed::CacheKeyHash> indices;
-    indices.reserve(inventory.objects.size());
-    for (std::size_t i = 0; i < inventory.objects.size(); ++i)
-        indices.insert_or_assign(inventory.objects[i].key, i);
     out.checkpoints.reserve(checkpoints.size());
     for (const auto& point : checkpoints) {
         StoragePrefixCheckpointView view{point.max_tokens, {}};
-        view.object_indices.reserve(point.objects.size());
-        for (const auto& object : point.objects) {
-            const auto index = indices.find(object.key);
-            if (index == indices.end()) throw std::logic_error("checkpoint dependency absent from inventory");
-            view.object_indices.push_back(index->second);
-        }
+        view.object_indices.reserve(point.object_indices.size());
+        for (const auto index : point.object_indices) view.object_indices.push_back(index);
         out.checkpoints.push_back(std::move(view));
     }
     return out;

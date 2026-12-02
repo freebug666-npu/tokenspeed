@@ -238,6 +238,7 @@ pub struct LookupPlan {
     /// Resolve available physical keys and already supplied hot pages into one prefix.
     pub resolve: Arc<
         dyn Fn(
+                &[Object],
                 &dyn Fn(&str) -> bool,
                 &[ts_scheduler::PeerPageSlotView],
             ) -> Result<Option<PrefixPlan>, Error>
@@ -245,6 +246,7 @@ pub struct LookupPlan {
             + Sync,
     >,
 }
+
 impl From<Vec<PrefixPlan>> for LookupPlan {
     fn from(candidates: Vec<PrefixPlan>) -> Self {
         let mut fallback_tokens: HashMap<String, Checkpoint> = HashMap::new();
@@ -278,7 +280,7 @@ impl From<Vec<PrefixPlan>> for LookupPlan {
                 .collect(),
             fallback_tokens,
             full_history_groups: HashSet::new(),
-            resolve: Arc::new(move |hits, reused| {
+            resolve: Arc::new(move |_, hits, reused| {
                 let reused: HashSet<_> = reused.iter().map(|p| (p.group_id, p.slot)).collect();
                 Ok(candidates
                     .iter()
@@ -461,7 +463,9 @@ fn combined_query<B: Backend>(
             return Err(Error("duplicate protected prefix result".into()));
         }
     }
-    let Some(mut selected) = (plan.resolve)(&|key| locations.contains_key(key), reused)? else {
+    let Some(mut selected) =
+        (plan.resolve)(&plan.objects, &|key| locations.contains_key(key), reused)?
+    else {
         return Ok(None);
     };
     let reused: HashSet<_> = reused.iter().map(|p| (p.group_id, p.slot)).collect();
@@ -566,6 +570,7 @@ fn query_one_inventory<B: Backend>(
                 break;
             }
             possible = (plan.resolve)(
+                &plan.objects,
                 &|key| {
                     inventory.contains_key(key)
                         && (!checked.contains(key) || locations.contains_key(key))
@@ -717,7 +722,7 @@ fn query_one_inventory<B: Backend>(
     // rows. Querying never pins local KV; eviction during I/O must not turn an
     // optimistic plan into a published hit. This also recovers a shorter fully
     // confirmed checkpoint if the query deadline expired between RPCs.
-    let selected = (plan.resolve)(&|key| locations.contains_key(key), reused)?;
+    let selected = (plan.resolve)(&plan.objects, &|key| locations.contains_key(key), reused)?;
     let Some(mut selected) = selected else {
         return Ok(None);
     };
@@ -1062,7 +1067,7 @@ impl LookupContext {
             max_batch_objects: limits.max_query_keys,
             ..Default::default()
         };
-        let mut object_indices = HashMap::<String, u32>::new();
+        let mut object_indices = HashMap::new();
         let mut descriptions = Vec::new();
         let mut choices = Vec::<Vec<Dependencies>>::new();
         let mut fallback_tokens = HashMap::new();
@@ -1071,29 +1076,32 @@ impl LookupContext {
             let mut full = BTreeMap::<i32, Vec<u32>>::new();
             for logical in &metadata.objects {
                 let group = logical.key.group_id;
-                let supplied = logical.slot >= 0
-                    && reused.contains(&(group, logical.slot))
-                    && !state_groups.contains(&group);
+                let is_state = state_groups.contains(&group);
+                let is_full = full_history_groups.contains(&group);
+                let supplied =
+                    logical.slot >= 0 && reused.contains(&(group, logical.slot)) && !is_state;
                 let mut indices = Vec::new();
                 let mut bytes = 0u64;
                 if !supplied {
                     for &t in &source.physical[&group] {
                         let template = &source.groups[&group][t];
-                        let key = object_key(
-                            &source.prefix,
-                            &logical.key.content_hash,
+                        let identity = (
+                            source.prefix.as_str(),
+                            logical.key.content_hash.as_str(),
                             template.key_group,
                             logical.key.page_offset,
                             template.key_rank,
                         );
-                        let index = *object_indices.entry(key).or_insert_with_key(|key| {
+                        let index = *object_indices.entry(identity).or_insert_with(|| {
+                            let (prefix, hash, group, offset, rank) = identity;
+                            let key = object_key(prefix, hash, group, offset, rank);
                             let index = request.objects.len() as u32;
                             request.objects.push(offload::PrefixObject {
                                 key: key.clone(),
                                 size: template.object.bytes,
                             });
                             descriptions.push(Object {
-                                key: key.clone(),
+                                key,
                                 slot: logical.slot,
                                 rank: template.object.rank,
                                 group_id: template.object.group_id,
@@ -1109,7 +1117,7 @@ impl LookupContext {
                             .checked_add(template.object.bytes)
                             .ok_or_else(|| Error("prefix cost overflow".into()))?;
                         indices.push(index);
-                        if state_groups.contains(&group) {
+                        if is_state {
                             fallback_tokens.insert(
                                 request.objects[index as usize].key.clone(),
                                 Checkpoint {
@@ -1121,7 +1129,7 @@ impl LookupContext {
                         }
                     }
                 }
-                if full_history_groups.contains(&group) && !supplied {
+                if is_full && !supplied {
                     full.entry(boundaries[logical.key.content_hash.as_str()])
                         .or_default()
                         .extend(indices.iter().copied());
@@ -1161,7 +1169,6 @@ impl LookupContext {
             choices.push(dependencies);
         }
         // The final transfer plan is materialized only for the selected hit.
-        let query_keys: Arc<[String]> = request.objects.iter().map(|o| o.key.clone()).collect();
         metadata.checkpoints.clear();
         let prompt = prompt.clone();
         let resolver = scheduler.clone();
@@ -1173,7 +1180,7 @@ impl LookupContext {
             objects: descriptions,
             fallback_tokens,
             full_history_groups,
-            resolve: Arc::new(move |available, reused| {
+            resolve: Arc::new(move |inventory, available, reused| {
                 let reused: HashSet<_> = reused.iter().map(|p| (p.group_id, p.slot)).collect();
                 let mut best: Option<PrefixPlan> = None;
                 for (variant, source) in sources.iter().enumerate() {
@@ -1187,7 +1194,7 @@ impl LookupContext {
                             || dep
                                 .indices
                                 .iter()
-                                .all(|&i| available(&query_keys[i as usize]))
+                                .all(|&i| available(&inventory[i as usize].key))
                         {
                             hits.push(logical.key.clone());
                             costs.push(if supplied { 0 } else { dep.bytes });
