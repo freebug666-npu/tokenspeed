@@ -1717,6 +1717,47 @@ mod tests {
             .plan(&metadata, &target, "weights1", 16)
             .unwrap()
             .unwrap();
+        let prepared = crate::peer::stored_layout::PreparedLayout::new(
+            Arc::new(restored.clone()),
+            &target,
+            "weights1",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            prepared.plan(&metadata, &target, "weights1", 16).unwrap(),
+            Some(plan.clone())
+        );
+        let mut changed = metadata.clone();
+        for object in &mut changed.objects {
+            object.key.content_hash = "different-prefix".into();
+            object.key.page_offset += 1;
+            object.slot += 7;
+        }
+        assert_eq!(
+            prepared.plan(&changed, &target, "weights1", 16).unwrap(),
+            restored.plan(&changed, &target, "weights1", 16).unwrap()
+        );
+        changed.objects.retain(|o| o.key.group_id == 0);
+        assert_eq!(
+            prepared.plan(&changed, &target, "weights1", 16).unwrap(),
+            restored.plan(&changed, &target, "weights1", 16).unwrap()
+        );
+        assert_eq!(
+            prepared.plan(&metadata, &target, "weights1", 1).unwrap(),
+            None
+        );
+        assert_eq!(
+            prepared
+                .plan(&metadata, &target, "wrong-weights", 16)
+                .unwrap(),
+            None
+        );
+        let mut other_reader = target.clone();
+        other_reader.digest[0] ^= 1;
+        assert!(prepared
+            .plan(&metadata, &other_reader, "weights1", 16)
+            .is_err());
         assert_eq!(plan.objects.len(), 16);
         assert!(plan
             .objects

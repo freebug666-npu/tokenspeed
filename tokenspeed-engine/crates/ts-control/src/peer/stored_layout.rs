@@ -281,3 +281,144 @@ impl StoredLayout {
         }))
     }
 }
+
+/// Validated field routes for one immutable source and reader generation.
+/// This contains no prefix hits, object locations, source leases or live pages.
+pub struct PreparedLayout {
+    source: Arc<StoredLayout>,
+    contract: Contract,
+    reader_digest: [u8; 32],
+    prefix: String,
+    routes: Vec<HashMap<u32, PreparedGroup>>,
+}
+struct PreparedGroup {
+    source_group: u32,
+    bytes: u64,
+    fragments: Arc<[StoredFragment]>,
+}
+impl std::ops::Deref for PreparedLayout {
+    type Target = StoredLayout;
+    fn deref(&self) -> &Self::Target {
+        &self.source
+    }
+}
+impl PreparedLayout {
+    /// Prepare in the bounded layout-discovery worker, outside request planning.
+    pub(crate) fn new(
+        source: Arc<StoredLayout>,
+        target: &Replica,
+        weight: &str,
+    ) -> Result<Option<Self>, Error> {
+        let contract = source.parsed()?;
+        let metadata = StoragePrefixPlanView {
+            max_tokens: 1,
+            checkpoints: Vec::new(),
+            objects: (0..target.contract.group_specs.len())
+                .map(|group_id| {
+                    Ok(ts_scheduler::StoragePrefixObjectView {
+                        key: ts_scheduler::StorageKeyView {
+                            group_id: u32::try_from(group_id).map_err(|e| Error(e.to_string()))?,
+                            content_hash: "0".repeat(64),
+                            page_offset: 0,
+                        },
+                        slot: 0,
+                    })
+                })
+                .collect::<Result<Vec<_>, Error>>()?,
+        };
+        let Some(plan) = source.plan(&metadata, target, weight, usize::MAX)? else {
+            return Ok(None);
+        };
+        let mut routes: Vec<HashMap<u32, PreparedGroup>> =
+            (0..target.members.len()).map(|_| HashMap::new()).collect();
+        for object in plan.objects {
+            let name = &target.contract.group_specs[object.group_id as usize].group_id;
+            let source_group = contract
+                .group_specs
+                .iter()
+                .position(|g| &g.group_id == name)
+                .ok_or_else(|| Error("missing persistent source group".into()))?;
+            routes[object.rank].insert(
+                object.group_id,
+                PreparedGroup {
+                    source_group: source_group as u32,
+                    bytes: object.bytes,
+                    fragments: object.fragments,
+                },
+            );
+        }
+        let prefix = ts_l3::keys::key_prefix(
+            &source.deployment_id,
+            weight,
+            if source.has_draft { weight } else { "" },
+        );
+        Ok(Some(Self {
+            source,
+            contract,
+            reader_digest: target.digest,
+            prefix,
+            routes,
+        }))
+    }
+    pub(crate) fn contract(&self) -> &Contract {
+        &self.contract
+    }
+    /// Bind immutable field routes to this request's hashes and logical slots.
+    pub(crate) fn plan(
+        &self,
+        metadata: &StoragePrefixPlanView,
+        target: &Replica,
+        weight: &str,
+        max_keys: usize,
+    ) -> Result<Option<PrefixPlan>, Error> {
+        if self.semantic != target.semantic
+            || self.weight_version != weight
+            || metadata.max_tokens <= 0
+        {
+            return Ok(None);
+        }
+        if self.reader_digest != target.digest {
+            return Err(Error("prepared source reader generation changed".into()));
+        }
+        let mut keys = HashSet::new();
+        let mut physical = Vec::with_capacity(metadata.objects.len());
+        for logical in &metadata.objects {
+            let route = self.routes[0]
+                .get(&logical.key.group_id)
+                .ok_or_else(|| Error("missing prepared source group".into()))?;
+            let key = ts_l3::keys::object_key(
+                &self.prefix,
+                &logical.key.content_hash,
+                route.source_group,
+                logical.key.page_offset,
+                0,
+            );
+            keys.insert(key.clone());
+            if keys.len() > max_keys {
+                return Ok(None);
+            }
+            physical.push(ts_mooncake::offload::PrefixKey::from(key));
+        }
+        let mut objects = Vec::with_capacity(metadata.objects.len() * self.routes.len());
+        for (rank, routes) in self.routes.iter().enumerate() {
+            for (logical, key) in metadata.objects.iter().zip(&physical) {
+                let route = routes
+                    .get(&logical.key.group_id)
+                    .ok_or_else(|| Error("missing prepared reader group".into()))?;
+                objects.push(Object {
+                    key: key.clone(),
+                    rank,
+                    group_id: logical.key.group_id,
+                    slot: logical.slot,
+                    bytes: route.bytes,
+                    fragments: route.fragments.clone(),
+                });
+            }
+        }
+        Ok(Some(PrefixPlan {
+            num_tokens: metadata.max_tokens,
+            members: self.routes.len(),
+            objects,
+        }))
+    }
+}

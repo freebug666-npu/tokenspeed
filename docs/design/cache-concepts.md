@@ -3627,6 +3627,17 @@ checkpoint dependencies retain their original indices. It renders the exact
 existing stored names only when they are inspected. Literal binary and JSON
 entry points remain available for older SDKs. Every path uses the same Master
 matching, source-liveness and read-protection algorithm.
+Compact queries allow up to 1,048,576 physical object references, including
+million-token requests whose logical pages expand into multiple physical shards.
+Shared dictionary bytes retain their bounded budget; repeated virtual names do
+not consume the literal-key byte budget.
+
+The bounded source-layout catalog prepares immutable field partitions and packed
+source offsets for the current reader generation in its discovery worker.
+Request planning binds those routes to fresh content hashes, page ordinals and
+logical slots. Weight and reader-generation checks prevent using another layout's
+routes. Prefix availability, provider liveness and read protection are checked
+for each request through the normal query path.
 
 A direct landing may reuse the reader's complete local prefix and explicitly
 owned Peer pages. Incidental per-group Device/Host hits above that prefix are
@@ -3637,8 +3648,8 @@ was silently omitted from its source plan.
 
 Direct L3 lookup phases carry the reader lease and token bound in the log.
 Inventory export and native matching report lock wait separately from their
-total duration. SDK encoding, adapter work and decoding have separate phase
-records. The same operations appear as host spans in the existing profiler.
+total duration. SDK encoding, adapter work, decoding, discovery, connection
+setup and RPC execution have separate request-correlated phase records. The same operations appear as host spans in the existing profiler.
 This lets full-query latency be compared with Master RPC latency under traffic.
 Source preparation failures report the same lease identifier and distinguish
 missing query records, exhausted preparation credits and backend errors; a

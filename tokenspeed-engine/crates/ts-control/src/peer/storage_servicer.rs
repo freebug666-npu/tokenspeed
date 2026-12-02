@@ -467,18 +467,12 @@ impl Service {
                         .backend
                         .observe_queries(observer.clone().map(|metrics| {
                             Arc::new(move |stage: &str, seconds| {
+                                tracing::info!(stage, wall_ms = seconds * 1000., "L3 SDK phase");
                                 let stage = match stage {
                                     "discovery" => "l3_discovery",
                                     "connect" => "l3_connect",
                                     "rpc" => "l3_rpc",
-                                    _ => {
-                                        tracing::info!(
-                                            stage,
-                                            wall_ms = seconds * 1000.,
-                                            "L3 SDK phase"
-                                        );
-                                        return;
-                                    }
+                                    _ => return,
                                 };
                                 metrics.stage(stage, "ok", seconds);
                             }) as ts_mooncake::offload::QueryObserver

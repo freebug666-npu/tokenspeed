@@ -927,9 +927,7 @@ impl LookupContext {
                     {
                         continue;
                     }
-                    let Ok(source) = layout.parsed() else {
-                        continue;
-                    };
+                    let source = layout.contract();
                     for (&group, bytes) in &mut group_costs {
                         let Some(target_group) = target.contract.group_specs.get(group as usize)
                         else {
@@ -1092,7 +1090,7 @@ impl LookupContext {
                         continue;
                     }
                 };
-                let source = layout.parsed().map_err(|e| Error(e.to_string()))?;
+                let source = layout.contract();
                 let source_prefix = ts_l3::keys::key_prefix(
                     &layout.deployment_id,
                     weight_version,

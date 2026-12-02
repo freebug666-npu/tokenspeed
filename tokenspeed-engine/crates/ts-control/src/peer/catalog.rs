@@ -20,7 +20,11 @@
 
 //! A bounded catalog of immutable source layouts, independent of live Decode.
 //! Only model-generation layouts are advertised; no request or prefix inventory.
-use super::{storage::Error, stored_layout::StoredLayout};
+use super::{
+    registered::Replica,
+    storage::Error,
+    stored_layout::{PreparedLayout, StoredLayout},
+};
 use sha2::{Digest, Sha256};
 use std::{
     sync::{
@@ -96,7 +100,7 @@ pub(super) fn discover(
 struct Worker {
     stop: Arc<AtomicBool>,
     thread: JoinHandle<()>,
-    layouts: Arc<RwLock<Vec<Arc<StoredLayout>>>>,
+    layouts: Arc<RwLock<Vec<Arc<PreparedLayout>>>>,
 }
 impl Drop for Worker {
     fn drop(&mut self) {
@@ -111,11 +115,13 @@ impl Drop for Worker {
 pub struct Catalog(Arc<Worker>);
 impl Catalog {
     /// Publish a Decode layout, or discover layouts for a direct Prefill reader.
+    /// Discovery prepares field routes for this fixed registered reader generation.
     pub fn start(
         io: MetadataHandle,
         semantic: [u8; 32],
         weight: String,
         source: Option<StoredLayout>,
+        reader: Arc<Replica>,
     ) -> Result<Self, Error> {
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
@@ -133,7 +139,15 @@ impl Catalog {
                     } else {
                         match discover(&io, &keys, &semantic, &weight) {
                             Ok(value) => {
-                                *published.write().unwrap_or_else(|e| e.into_inner()) = value
+                                let mut prepared = Vec::with_capacity(value.len());
+                                for source in value {
+                                    match PreparedLayout::new(source, &reader, &weight) {
+                                        Ok(Some(layout)) => prepared.push(Arc::new(layout)),
+                                        Ok(None) => {},
+                                        Err(error) => tracing::debug!(%error, "incompatible persistent source layout"),
+                                    }
+                                }
+                                *published.write().unwrap_or_else(|e| e.into_inner()) = prepared
                             }
                             Err(error) => {
                                 tracing::warn!(%error,"L3 source layout discovery unavailable")
@@ -153,7 +167,7 @@ impl Catalog {
         })))
     }
     /// Scheduler-side planning reads a snapshot and never waits for store I/O.
-    pub fn snapshot(&self) -> Vec<Arc<StoredLayout>> {
+    pub fn snapshot(&self) -> Vec<Arc<PreparedLayout>> {
         self.0
             .layouts
             .read()

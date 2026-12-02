@@ -444,6 +444,7 @@ pub fn start(
                             layout.semantic,
                             l3.weight_version.clone(),
                             source,
+                            layout.clone(),
                         )
                         .map_err(|e| e.to_string())?,
                     )

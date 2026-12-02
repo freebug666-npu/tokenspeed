@@ -634,7 +634,7 @@ impl Client {
         {
             return Err(Error("invalid combined query keys or tenant".into()));
         }
-        if query.objects.len() > 262144 || query.layouts.is_empty() || query.layouts.len() > 16 {
+        if query.objects.len() > 1_048_576 || query.layouts.is_empty() || query.layouts.len() > 16 {
             return Err(Error("invalid combined prefix query bounds".into()));
         }
         #[derive(serde::Serialize)]
@@ -1217,6 +1217,100 @@ mod tests {
         for (key, row) in keys.iter().zip(rows) {
             assert_eq!(row[0].endpoint, *key);
         }
+    }
+
+    #[test]
+    fn combined_query_supports_one_million_tokens_with_many_physical_shards() {
+        // Mock only the remote SDK call. Exercise Client's real count checks,
+        // compact encoder, binary response decoder and boundary validation.
+        unsafe extern "C" fn compact(
+            _: *const c_char,
+            _: *const c_char,
+            bytes: *const u8,
+            length: usize,
+            size: *mut usize,
+        ) -> *mut c_char {
+            let wire = unsafe { std::slice::from_raw_parts(bytes.cast::<u8>(), length) };
+            let mut offset = 8;
+            let count = |offset: &mut usize| {
+                let value = u32::from_le_bytes(wire[*offset..*offset + 4].try_into().unwrap());
+                *offset += 4;
+                value as usize
+            };
+            let tenant = count(&mut offset);
+            offset += tenant;
+            for _ in 0..3 {
+                for _ in 0..count(&mut offset) {
+                    let length = count(&mut offset);
+                    offset += length;
+                }
+            }
+            assert_eq!(count(&mut offset), 8192 * 65);
+            let mut response = [0u8; 57];
+            // One layout, no cached objects: all other fields are zero.
+            response[41..45].copy_from_slice(&1u32.to_le_bytes());
+            unsafe { *size = response.len() };
+            Box::into_raw(Box::new(response)).cast::<c_char>()
+        }
+        unsafe extern "C" fn unused(
+            _: *const c_char,
+            _: *const c_char,
+            _: *const c_char,
+        ) -> *mut c_char {
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn free(raw: *mut c_char) {
+            drop(unsafe { Box::from_raw(raw.cast::<[u8; 57]>()) });
+        }
+        let client = Client {
+            call: unused,
+            prefix_call: None,
+            prefix_binary: None,
+            prefix_compact: Some(compact),
+            free,
+            observer: Mutex::new(None),
+            query_key_limit: 4096,
+            prefix_query_supported: true,
+            _library: libloading::os::unix::Library::this().into(),
+        };
+        let keys = PrefixKey::indexed(
+            vec![Arc::from("model-weight")],
+            (0..8192).map(|i| Arc::from(format!("{i:064x}"))).collect(),
+            (0..65)
+                .map(|i| Arc::from(format!("|g{i}|o0|r0|c0")))
+                .collect(),
+            (0..8192)
+                .flat_map(|h| (0..65).map(move |s| (0, h, s)))
+                .collect(),
+        )
+        .unwrap();
+        let request = PrefixQuery {
+            max_batch_objects: 4096,
+            objects: keys
+                .into_iter()
+                .map(|key| PrefixObject { key, size: 16 })
+                .collect(),
+            layouts: vec![PrefixLayout {
+                max_tokens: 1_048_576,
+                page_size: 128,
+                full_kv: (0..8192)
+                    .map(|i| PrefixEntry {
+                        position: (i + 1) * 128,
+                        objects: vec![i as u32 * 65],
+                    })
+                    .collect(),
+                checkpoints: vec![PrefixEntry {
+                    position: 1_048_576,
+                    objects: vec![8191 * 65 + 1],
+                }],
+            }],
+        };
+        let result = client
+            .query_prefix("127.0.0.1:1234", "test", &request, Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(result.full_tokens, vec![0]);
+        assert_eq!(result.checkpoint_tokens, vec![0]);
+        assert!(result.objects.is_empty());
     }
 
     #[test]
