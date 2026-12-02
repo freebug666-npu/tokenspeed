@@ -20,10 +20,27 @@ context explicitly from bootstrap. These bounds belong to the cache geometry
 and model configuration, not process-global state.
 Direct L3 queries follow the request and model context without an additional
 fixed token cap. RPC key counts and prepared bytes bound each batch independently.
-Metadata RPCs allow up to 8192 keys. The first history probe stays at most
-1024 keys to stop cold misses early. Older native adapters advertise no larger
-capability and are automatically called in their original 1024-key batches;
-this does not alter source-buffer prepare limits or read protection.
+Direct discovery uses one `QueryRecoverablePrefix` Master RPC. The caller shares
+one immutable object inventory across ascending Full KV pages and descending
+checkpoint dependencies for each source layout. The Master stops each Full chain
+at its first unavailable page, renews the confirmed prefix, and checks sparse
+State, convolution and window dependencies only below that bound. Returned
+replicas have ordinary read protection; a failed renewal cannot become a hit.
+The caller still applies the native matcher to current local/Peer coverage and
+checks complete rank and resource dependencies before admission. There is no
+client-side progressive probing or per-candidate retry in this path.
+
+The native inventory exports checkpoint-only requirements without repeating
+Full history at every candidate. Locally resident objects and confirmed Peer
+pages are omitted; late composition of Peer pages updates dependency references
+without changing immutable object indices. Cache group geometry and logical
+prefix granularity determine every boundary. Source layouts remain independent.
+The ABI-4 companion explicitly advertises combined-query capability version 1;
+missing capability is an error rather than silent ordinary-query fallback.
+Ordinary metadata RPCs keep their 8192-key limit. The combined request is bounded
+by object/reference counts, key bytes, an internal metadata batch limit and a
+deadline, not a fixed token-length cap. Source-buffer preparation and read
+protection retain their separate limits.
 An omitted per-request byte ceiling, aggregate source quota, or source-batch
 count adds no fixed whole-prefix limit. Model context and ordinary destination
 admission still bound the logical restore. Source providers enforce their
@@ -39,26 +56,13 @@ this calculation. Actual key presence and source-layout costs still determine
 the final complete hit.
 Persistent field slices are immutable per reader rank and cache group; candidate
 objects share these slices until the selected read is encoded for its readers.
-Each L3 query batch covers dependencies of the longest still-feasible prefix
-selected by the native matcher. A history gap or byte budget can shorten that
-prefix before the next RPC. State checkpoints above that bound are excluded.
-After probing, once its Full-history dependencies are confirmed, remaining
-batch capacity can cover lower checkpoints so sparse snapshots do not require
-one RPC per boundary. Lower checkpoints probe the physical shard that most
-recently ruled out a higher checkpoint; a hit still requires every State group
-and owner. This also handles one missing owner among otherwise dense snapshots.
-Unique physical dependencies and their byte costs are computed once per query,
-and reused during native prefix matching. Required keys retain inventory indexes;
-selecting a batch does not scan unrelated checkpoints. Sliding windows are
-validated at each selected checkpoint.
-An optimistic dependency plan is reused across successful metadata batches.
-A required miss invalidates it immediately; a final native match rechecks current
-local pages and all confirmed physical owners before returning any hit.
-Once a complete hit reaches the inventory's logical bound, matching stops.
-A cold full hit first queries only its own dependencies. Peer KV pages are
-indexed once per match rather than scanned for every persistent object.
-Group kinds come from the native scheduler configuration; their live page
-slots are not kind markers.
+The Master may prefetch a bounded internal window, but never renews an unused
+Full suffix or starts a later window after a gap. Its scoped window is reused
+through inspection and protection with object-generation checks. A missing
+State invalidates only that checkpoint; alternative checkpoints and source
+layouts remain eligible. Window/sink dependencies are supplied explicitly by
+the native planner. Discovery does not reserve local pages, so the final native
+match rechecks live local availability and confirmed protected replicas.
 
 All source members must pin the proposed checkpoint before the holder grants a
 read. All reader members must report retirement before sending RELEASE.

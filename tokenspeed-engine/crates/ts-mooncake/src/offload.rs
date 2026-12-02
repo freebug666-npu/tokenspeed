@@ -50,6 +50,59 @@ pub struct Replica {
     pub generation: [u64; 2],
 }
 
+/// One immutable object named by a combined prefix query.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PrefixObject {
+    /// Immutable object key.
+    pub key: String,
+    /// Expected complete object size in bytes.
+    pub size: u64,
+}
+/// Required object indices at one logical position.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PrefixEntry {
+    /// Logical token boundary.
+    pub position: i32,
+    /// Object indices or protected result rows.
+    pub objects: Vec<u32>,
+}
+/// A coherent source layout, with ascending Full KV and descending checkpoints.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PrefixLayout {
+    /// Largest candidate boundary in this source layout.
+    pub max_tokens: i32,
+    /// Prefix page granularity in tokens.
+    pub page_size: i32,
+    /// Ascending Full KV pages.
+    pub full_kv: Vec<PrefixEntry>,
+    /// Descending checkpoint dependency groups.
+    pub checkpoints: Vec<PrefixEntry>,
+}
+/// Keys are shared by index; no Full prefix is copied for every State candidate.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct PrefixQuery {
+    /// Maximum metadata keys per internal Master batch, not a token cap.
+    pub max_batch_objects: usize,
+    /// Object indices or protected result rows.
+    pub objects: Vec<PrefixObject>,
+    /// Independent coherent source layouts.
+    pub layouts: Vec<PrefixLayout>,
+}
+/// Only protected readable replicas are returned by the combined RPC.
+#[derive(Debug, Clone)]
+pub struct PrefixResult {
+    /// Object indices or protected result rows.
+    pub objects: Vec<(usize, Vec<Replica>)>,
+    /// Confirmed continuous Full upper bound per source layout.
+    pub full_tokens: Vec<i32>,
+    /// Largest complete checkpoint per source layout.
+    pub checkpoint_tokens: Vec<i32>,
+    /// Unique objects whose metadata was inspected.
+    pub queried_objects: u64,
+    /// Unique objects successfully protected for reading.
+    pub protected_objects: u64,
+}
+
 /// Memory prepared at one storage owner under its native buffer lease.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct Ready {
@@ -75,6 +128,7 @@ pub struct Client {
     free: Free,
     observer: Mutex<Option<QueryObserver>>,
     query_key_limit: usize,
+    prefix_query_supported: bool,
     _library: libloading::Library,
 }
 
@@ -135,6 +189,11 @@ impl Client {
                         .ok_or_else(|| Error("invalid native query key limit".into()))?,
                     Err(_) => 1024,
                 },
+                prefix_query_supported: library
+                    .get::<unsafe extern "C" fn() -> u64>(
+                        b"ts_mooncake_offload_prefix_query_version",
+                    )
+                    .is_ok_and(|version| version() == 1),
                 _library: library,
             }))
         }
@@ -146,7 +205,9 @@ impl Client {
     }
 
     fn invoke<T: DeserializeOwned>(&self, endpoint: &str, request: Value) -> Result<T, Error> {
-        let (host, port) = if endpoint.starts_with("etcd://") && request["mode"] == "query" {
+        let (host, port) = if endpoint.starts_with("etcd://")
+            && matches!(request["mode"].as_str(), Some("query" | "prefix_query"))
+        {
             (endpoint, "")
         } else {
             let (host, port) = endpoint
@@ -244,6 +305,115 @@ impl Client {
             }
         }
         query_rows(reply.objects)
+    }
+
+    /// Ordered Full discovery, sparse checkpoint matching and read protection
+    /// in one Master RPC. Unsupported native adapters fail explicitly.
+    pub fn query_prefix(
+        &self,
+        endpoint: &str,
+        tenant: &str,
+        query: &PrefixQuery,
+        timeout: Duration,
+    ) -> Result<PrefixResult, Error> {
+        if !self.prefix_query_supported {
+            return Err(Error(
+                "native SDK lacks combined prefix query support".into(),
+            ));
+        }
+        if tenant.is_empty()
+            || tenant.len() > 4096
+            || tenant.contains('\0')
+            || query.max_batch_objects == 0
+            || query.max_batch_objects > 8192
+            || query.objects.iter().any(|o| {
+                o.key.is_empty() || o.key.len() > 4096 || o.key.contains('\0') || o.size == 0
+            })
+        {
+            return Err(Error("invalid combined query keys or tenant".into()));
+        }
+        if query.objects.len() > 262144 || query.layouts.is_empty() || query.layouts.len() > 16 {
+            return Err(Error("invalid combined prefix query bounds".into()));
+        }
+        #[derive(Deserialize)]
+        struct Reply {
+            objects: Vec<Value>,
+            full_tokens: Vec<i32>,
+            checkpoint_tokens: Vec<i32>,
+            queried_objects: u64,
+            protected_objects: u64,
+            timing_seconds: std::collections::HashMap<String, f64>,
+        }
+        let reply: Reply = self.invoke(
+            endpoint,
+            json!({"mode":"prefix_query", "tenant":tenant,
+            "objects":query.objects, "layouts":query.layouts, "max_batch_objects":query.max_batch_objects, "timeout_ms":timeout_ms(timeout)?}),
+        )?;
+        for stage in ["discovery", "connect", "rpc"] {
+            if let Some(&seconds) = reply
+                .timing_seconds
+                .get(stage)
+                .filter(|v| v.is_finite() && **v >= 0.)
+            {
+                if let Some(observer) = self.observer.lock().unwrap().as_ref() {
+                    observer(stage, seconds);
+                }
+            }
+        }
+        if reply.full_tokens.len() != query.layouts.len()
+            || reply.checkpoint_tokens.len() != query.layouts.len()
+        {
+            return Err(Error("prefix result layout count mismatch".into()));
+        }
+        for (i, layout) in query.layouts.iter().enumerate() {
+            let full = reply.full_tokens[i];
+            let point = reply.checkpoint_tokens[i];
+            if layout.page_size <= 0
+                || full < 0
+                || full > layout.max_tokens
+                || full % layout.page_size != 0
+                || point < 0
+                || point > full
+                || (point > 0 && !layout.checkpoints.iter().any(|p| p.position == point))
+            {
+                return Err(Error("invalid combined prefix boundary".into()));
+            }
+        }
+        if reply.protected_objects > reply.queried_objects
+            || reply.queried_objects > query.objects.len() as u64
+        {
+            return Err(Error("invalid prefix query accounting".into()));
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut objects = Vec::with_capacity(reply.objects.len());
+        for row in reply.objects {
+            let index = row
+                .get("index")
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&i| i < query.objects.len())
+                .ok_or_else(|| Error("invalid prefix object index".into()))?;
+            if !seen.insert(index) {
+                return Err(Error("duplicate prefix object index".into()));
+            }
+            let mut values = query_rows(vec![row])?;
+            let replicas = values.pop().unwrap();
+            if replicas.is_empty()
+                || replicas
+                    .iter()
+                    .any(|r| r.bytes != query.objects[index].size)
+            {
+                return Err(Error("invalid protected prefix object".into()));
+            }
+            objects.push((index, replicas));
+        }
+        Ok(PrefixResult {
+            objects,
+            full_tokens: reply.full_tokens,
+            checkpoint_tokens: reply.checkpoint_tokens,
+            queried_objects: reply.queried_objects,
+            protected_objects: reply.protected_objects,
+        })
     }
 
     /// Prepare packed objects without supplying or allocating any L1/L2
@@ -412,6 +582,82 @@ impl ReadingLease {
 mod tests {
     use super::*;
     #[test]
+    fn combined_query_preserves_positions_and_uses_one_transport_call() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn rpc(
+            _: *const c_char,
+            _: *const c_char,
+            raw: *const c_char,
+        ) -> *mut c_char {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            let input: Value =
+                serde_json::from_str(unsafe { CStr::from_ptr(raw) }.to_str().unwrap()).unwrap();
+            let mode = input["mode"] == "prefix_query"
+                && input["max_batch_objects"] == 64
+                && input["layouts"][0]["page_size"] == 64
+                && input["layouts"][0]["checkpoints"][0]["position"] == 128;
+            let index = if input["tenant"] == "bad-index" { 1 } else { 0 };
+            let row = json!({"index":index,"ssd":[{"endpoint":"provider","bytes":16,"generation":[1,2]}]});
+            let objects = if input["tenant"] == "duplicate" {
+                vec![row.clone(), row]
+            } else {
+                vec![row]
+            };
+            let reply = if mode {
+                json!({"objects":objects,"full_tokens":[128],"checkpoint_tokens":[128],
+                "queried_objects":1,"protected_objects":1,"timing_seconds":{}})
+            } else {
+                json!({"error":"request contract changed"})
+            };
+            CString::new(reply.to_string()).unwrap().into_raw()
+        }
+        unsafe extern "C" fn free(raw: *mut c_char) {
+            drop(unsafe { CString::from_raw(raw) });
+        }
+        let client = Client {
+            call: rpc,
+            free,
+            observer: Mutex::new(None),
+            query_key_limit: 1024,
+            prefix_query_supported: true,
+            _library: libloading::os::unix::Library::this().into(),
+        };
+        let query = PrefixQuery {
+            max_batch_objects: 64,
+            objects: vec![PrefixObject {
+                key: "kv".into(),
+                size: 16,
+            }],
+            layouts: vec![PrefixLayout {
+                max_tokens: 128,
+                page_size: 64,
+                full_kv: vec![PrefixEntry {
+                    position: 64,
+                    objects: vec![0],
+                }],
+                checkpoints: vec![PrefixEntry {
+                    position: 128,
+                    objects: vec![0],
+                }],
+            }],
+        };
+        let reply = client
+            .query_prefix("127.0.0.1:1234", "test", &query, Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(reply.objects[0].0, 0);
+        assert_eq!(reply.objects[0].1[0].generation, [1, 2]);
+        assert_eq!(reply.full_tokens, [128]);
+        assert_eq!(reply.checkpoint_tokens, [128]);
+        for tenant in ["bad-index", "duplicate"] {
+            assert!(client
+                .query_prefix("127.0.0.1:1234", tenant, &query, Duration::from_secs(1))
+                .is_err());
+        }
+    }
+
+    #[test]
     fn older_query_limit_splits_batches_without_reordering_rows() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -437,6 +683,7 @@ mod tests {
             drop(unsafe { CString::from_raw(raw) });
         }
         let client = Client {
+            prefix_query_supported: false,
             call: rpc,
             free,
             observer: Mutex::new(None),
@@ -472,6 +719,7 @@ mod tests {
             drop(unsafe { CString::from_raw(raw) });
         }
         let client = Arc::new(Client {
+            prefix_query_supported: false,
             call: release,
             free,
             observer: Mutex::new(None),

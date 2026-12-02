@@ -576,7 +576,12 @@ StoragePrefixPlanView storage_query_objects_from_hashes(const tokenspeed::Schedu
     rust::Slice<const std::int32_t> ids, rust::Slice<const rust::String> hashes, std::int32_t max_tokens) {
     std::vector<std::string> chain;
     for (const auto& hash : hashes) chain.emplace_back(hash);
-    return storage_plan_view(scheduler.GetStorageQueryObjectsFromHashes({ids.data(), ids.size()}, chain, max_tokens));
+    auto out = storage_plan_view(scheduler.GetStorageQueryObjectsFromHashes({ids.data(), ids.size()}, chain, max_tokens));
+    for (const auto& point : scheduler.GetStorageCheckpointQueryObjectsFromHashes({ids.data(), ids.size()}, chain, max_tokens)) {
+        auto view = storage_plan_view(point);
+        out.checkpoints.push_back(StoragePrefixCheckpointView{view.max_tokens, std::move(view.objects)});
+    }
+    return out;
 }
 StoragePrefixPlanView resumable_storage_objects_from_hashes(const tokenspeed::Scheduler& scheduler,
     rust::Slice<const std::int32_t> ids, rust::Slice<const rust::String> hashes, std::int32_t max_tokens, rust::Slice<const StorageKeyView> hits, rust::Slice<const std::uint64_t> sizes, std::uint64_t max_bytes) {

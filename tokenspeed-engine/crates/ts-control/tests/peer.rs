@@ -22,6 +22,8 @@
 //! real schedulers, real sockets, and memory both replicas address through
 //! one arena (`docs/rfcs/0004-peer-prefix-sharing.md`).
 
+#[path = "support/prefix_master.rs"]
+mod prefix_master;
 use std::{
     ffi::CString,
     sync::{mpsc, Arc, Once},
@@ -269,6 +271,14 @@ result = ts.Scheduler(cfg)
             queried_keys: AtomicUsize,
         }
         impl Backend for QueryOnly {
+            fn query_prefix(
+                &self,
+                request: &ts_mooncake::offload::PrefixQuery,
+                _deadline: std::time::Instant,
+            ) -> Result<ts_mooncake::offload::PrefixResult, Error> {
+                prefix_master::query(request, |keys| self.query(keys)).map_err(Error)
+            }
+
             type Prepared = offload::PreparedLease;
             fn query(&self, keys: &[String]) -> Result<Vec<Vec<offload::Replica>>, Error> {
                 self.calls.fetch_add(1, Ordering::Relaxed);
@@ -1660,6 +1670,13 @@ mod storage_restore {
         }
     }
     impl Backend for Provider {
+        fn query_prefix(
+            &self,
+            request: &ts_mooncake::offload::PrefixQuery,
+            _deadline: std::time::Instant,
+        ) -> Result<ts_mooncake::offload::PrefixResult, Error> {
+            prefix_master::query(request, |keys| self.query(keys)).map_err(Error)
+        }
         type Prepared = Source;
         fn query(&self, keys: &[String]) -> Result<Vec<Vec<SsdReplica>>, Error> {
             *self.queries.lock() += 1;

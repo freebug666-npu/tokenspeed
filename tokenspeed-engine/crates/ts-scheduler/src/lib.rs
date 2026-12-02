@@ -635,9 +635,18 @@ mod ffi {
         slot: i32,
     }
 
+    /// Non-history dependencies for one legal storage checkpoint.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct StoragePrefixCheckpointView {
+        max_tokens: i32,
+        objects: Vec<StoragePrefixObjectView>,
+    }
+
     /// Exact-boundary metadata, not a storage hit or a capacity reservation.
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct StoragePrefixPlanView {
+        /// Sparse State and window requirements, in descending position order.
+        checkpoints: Vec<StoragePrefixCheckpointView>,
         /// Complete dependencies for the described boundary.
         objects: Vec<StoragePrefixObjectView>,
         /// Positive when complete, zero when illegal, negative over key budget.

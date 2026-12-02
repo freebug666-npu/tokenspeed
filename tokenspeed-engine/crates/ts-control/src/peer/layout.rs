@@ -1677,6 +1677,7 @@ mod tests {
             .map(|group| ts_l3::keys::object_key(&prefix, "hash", group, 0, 0))
             .collect::<Vec<_>>();
         let metadata = StoragePrefixPlanView {
+            checkpoints: Vec::new(),
             max_tokens: 4,
             objects: (0..2)
                 .map(|group| StoragePrefixObjectView {
@@ -1885,6 +1886,7 @@ mod tests {
         let plan = source
             .plan(
                 &StoragePrefixPlanView {
+                    checkpoints: Vec::new(),
                     max_tokens: 4,
                     objects: vec![StoragePrefixObjectView {
                         key: StorageKeyView {
@@ -1904,6 +1906,7 @@ mod tests {
         let repeated = source
             .plan(
                 &StoragePrefixPlanView {
+                    checkpoints: Vec::new(),
                     max_tokens: 8,
                     objects: (0..2)
                         .map(|slot| StoragePrefixObjectView {

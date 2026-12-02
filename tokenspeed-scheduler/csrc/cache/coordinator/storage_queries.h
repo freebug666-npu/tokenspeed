@@ -98,6 +98,7 @@ public:
     // landing. Pure metadata: neither Host nor Device references are acquired.
     // Linear inventory: each history/window block once, plus checkpoint keys.
     StoragePrefixPlan PrefixQueryObjects(const PromptPrefix& prompt) const;
+    std::vector<StoragePrefixPlan> CheckpointQueryObjects(const PromptPrefix& prompt) const;
     // Ordinary matcher over external availability; returns only nonlocal dependencies.
     StoragePrefixPlan ResumablePrefixObjects(const PromptPrefix& prompt, std::span<const CacheKey> hits,
                                              std::span<const std::uint64_t> sizes, std::uint64_t max_bytes) const;

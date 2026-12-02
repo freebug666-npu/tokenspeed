@@ -20,6 +20,8 @@
 
 //! Long-context complete and sparse checkpoint matching using the real scheduler.
 
+#[path = "support/prefix_master.rs"]
+mod prefix_master;
 use parking_lot::Mutex;
 use pyo3::{prelude::*, types::PyDict};
 use std::{
@@ -63,6 +65,14 @@ struct Present {
     allowed_queries: Option<HashSet<String>>,
 }
 impl Backend for Present {
+    fn query_prefix(
+        &self,
+        request: &ts_mooncake::offload::PrefixQuery,
+        _deadline: std::time::Instant,
+    ) -> Result<ts_mooncake::offload::PrefixResult, Error> {
+        prefix_master::query(request, |keys| self.query(keys)).map_err(Error)
+    }
+
     type Prepared = offload::PreparedLease;
     fn query(&self, keys: &[String]) -> Result<Vec<Vec<offload::Replica>>, Error> {
         if self
