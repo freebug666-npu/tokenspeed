@@ -63,7 +63,13 @@ pub fn object_key(
     page_offset: i32,
     rank: i64,
 ) -> String {
-    format!("{prefix}_{content_hash}|g{group}|o{page_offset}|r{rank}|c0")
+    let mut key = String::with_capacity(prefix.len() + content_hash.len() + 51);
+    write!(
+        key,
+        "{prefix}_{content_hash}|g{group}|o{page_offset}|r{rank}|c0"
+    )
+    .expect("writing to a String");
+    key
 }
 
 /// `value` as Python's `json.dumps` writes a string: ASCII only, the short

@@ -187,6 +187,7 @@ result=ts.Scheduler(cfg)
             "full",
             "sparse-state",
             "partial-history",
+            "history-gap-with-cached-suffix",
             "partial-sparse-state",
             "empty",
         ] {
@@ -220,6 +221,13 @@ result=ts.Scheduler(cfg)
                     HashSet::new()
                 } else if scenario == "partial-history" {
                     partial.objects.iter().map(|o| o.key.clone()).collect()
+                } else if scenario == "history-gap-with-cached-suffix" {
+                    persisted
+                        .objects
+                        .iter()
+                        .filter(|o| o.group_id != 0 || o.slot != checkpoint / 128)
+                        .map(|o| o.key.clone())
+                        .collect()
                 } else if scenario == "partial-sparse-state" {
                     persisted
                         .objects

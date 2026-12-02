@@ -119,6 +119,180 @@ pub struct Ready {
 type Call = unsafe extern "C" fn(*const c_char, *const c_char, *const c_char) -> *mut c_char;
 type Free = unsafe extern "C" fn(*mut c_char);
 
+type PrefixBinaryCall =
+    unsafe extern "C" fn(*const c_char, *const c_char, *const u8, usize, *mut usize) -> *mut c_char;
+
+fn endpoint_parts(endpoint: &str, metadata: bool) -> Result<(CString, CString), Error> {
+    let (host, port) = if metadata && endpoint.starts_with("etcd://") {
+        (endpoint, "")
+    } else {
+        let (host, port) = endpoint
+            .rsplit_once(':')
+            .ok_or_else(|| Error("invalid endpoint".into()))?;
+        if host.is_empty() || port.parse::<u16>().ok().is_none_or(|p| p == 0) {
+            return Err(Error("invalid endpoint".into()));
+        }
+        (host, port)
+    };
+    let host = CString::new(host.trim_start_matches('[').trim_end_matches(']'))
+        .map_err(|e| Error(e.to_string()))?;
+    let port = CString::new(port).map_err(|e| Error(e.to_string()))?;
+    Ok((host, port))
+}
+
+struct Response<'a> {
+    ptr: *mut c_char,
+    client: &'a Client,
+}
+impl<'a> Response<'a> {
+    fn new(ptr: *mut c_char, client: &'a Client) -> Result<Self, Error> {
+        if ptr.is_null() {
+            return Err(Error("bridge allocation failed".into()));
+        }
+        Ok(Self { ptr, client })
+    }
+}
+impl Drop for Response<'_> {
+    fn drop(&mut self) {
+        unsafe { (self.client.free)(self.ptr) };
+    }
+}
+
+#[derive(Deserialize)]
+struct PrefixRow {
+    index: usize,
+    ssd: Vec<Replica>,
+}
+
+#[derive(Deserialize)]
+struct PrefixReply {
+    objects: Vec<PrefixRow>,
+    full_tokens: Vec<i32>,
+    checkpoint_tokens: Vec<i32>,
+    queried_objects: u64,
+    protected_objects: u64,
+    timing_seconds: std::collections::HashMap<String, f64>,
+    error: Option<Value>,
+    remote_error: Option<Value>,
+}
+
+fn encode_prefix_request(
+    query: &PrefixQuery,
+    tenant: &str,
+    timeout: Duration,
+) -> Result<Vec<u8>, Error> {
+    fn count(out: &mut Vec<u8>, n: usize) -> Result<(), Error> {
+        let n = u32::try_from(n).map_err(|_| Error("prefix binary count overflow".into()))?;
+        out.extend(n.to_le_bytes());
+        Ok(())
+    }
+    fn entries(out: &mut Vec<u8>, entries: &[PrefixEntry]) -> Result<(), Error> {
+        count(out, entries.len())?;
+        for entry in entries {
+            out.extend(entry.position.to_le_bytes());
+            count(out, entry.objects.len())?;
+            for &i in &entry.objects {
+                out.extend(i.to_le_bytes());
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::with_capacity(query.objects.len() * 128);
+    out.extend((timeout_ms(timeout)? as u32).to_le_bytes());
+    count(&mut out, query.max_batch_objects)?;
+    count(&mut out, tenant.len())?;
+    out.extend_from_slice(tenant.as_bytes());
+    count(&mut out, query.objects.len())?;
+    for object in &query.objects {
+        count(&mut out, object.key.len())?;
+        out.extend_from_slice(object.key.as_bytes());
+        out.extend(object.size.to_le_bytes());
+    }
+    count(&mut out, query.layouts.len())?;
+    for layout in &query.layouts {
+        out.extend(layout.max_tokens.to_le_bytes());
+        out.extend(layout.page_size.to_le_bytes());
+        entries(&mut out, &layout.full_kv)?;
+        entries(&mut out, &layout.checkpoints)?;
+    }
+    Ok(out)
+}
+
+fn decode_prefix_reply(mut bytes: &[u8], max_objects: usize) -> Result<PrefixReply, Error> {
+    fn truncated() -> Error {
+        Error("truncated prefix binary reply".into())
+    }
+    fn field<const N: usize>(bytes: &mut &[u8]) -> Result<[u8; N], Error> {
+        let (value, rest) = bytes.split_first_chunk::<N>().ok_or_else(truncated)?;
+        *bytes = rest;
+        Ok(*value)
+    }
+    fn count(bytes: &mut &[u8], limit: usize, item_min_bytes: usize) -> Result<usize, Error> {
+        let value = u32::from_le_bytes(field(bytes)?) as usize;
+        if value > limit || value > bytes.len() / item_min_bytes {
+            return Err(Error("invalid prefix binary reply count".into()));
+        }
+        Ok(value)
+    }
+    match field::<1>(&mut bytes)? {
+        [0] => {}
+        [1] => return Err(Error(String::from_utf8_lossy(bytes).into_owned())),
+        _ => return Err(Error("invalid prefix binary reply status".into())),
+    }
+    let queried_objects = u64::from_le_bytes(field(&mut bytes)?);
+    let protected_objects = u64::from_le_bytes(field(&mut bytes)?);
+    let mut timing_seconds = std::collections::HashMap::new();
+    for phase in ["discovery", "connect", "rpc"] {
+        timing_seconds.insert(phase.into(), f64::from_le_bytes(field(&mut bytes)?));
+    }
+    let layouts = count(&mut bytes, 16, 8)?;
+    let full_tokens: Vec<_> = (0..layouts)
+        .map(|_| field(&mut bytes).map(i32::from_le_bytes))
+        .collect::<Result<_, _>>()?;
+    let checkpoint_tokens: Vec<_> = (0..layouts)
+        .map(|_| field(&mut bytes).map(i32::from_le_bytes))
+        .collect::<Result<_, _>>()?;
+    let rows = count(&mut bytes, max_objects, 8)?;
+    let mut objects = Vec::with_capacity(rows);
+    for _ in 0..rows {
+        let index = u32::from_le_bytes(field(&mut bytes)?) as usize;
+        let replicas = count(&mut bytes, usize::MAX, 28)?;
+        let mut ssd = Vec::with_capacity(replicas);
+        for _ in 0..replicas {
+            let size = u64::from_le_bytes(field(&mut bytes)?);
+            let generation = [
+                u64::from_le_bytes(field(&mut bytes)?),
+                u64::from_le_bytes(field(&mut bytes)?),
+            ];
+            let length = count(&mut bytes, 4096, 1)?;
+            let (endpoint, rest) = bytes.split_at(length);
+            let endpoint = std::str::from_utf8(endpoint)
+                .map_err(|e| Error(e.to_string()))?
+                .to_owned();
+            bytes = rest;
+            ssd.push(Replica {
+                endpoint,
+                bytes: size,
+                generation,
+            });
+        }
+        objects.push(PrefixRow { index, ssd });
+    }
+    if !bytes.is_empty() {
+        return Err(Error("trailing prefix binary reply".into()));
+    }
+    Ok(PrefixReply {
+        objects,
+        full_tokens,
+        checkpoint_tokens,
+        queried_objects,
+        protected_objects,
+        timing_seconds,
+        error: None,
+        remote_error: None,
+    })
+}
+
 /// Optional observer for native metadata discovery, connect and RPC durations.
 pub type QueryObserver = Arc<dyn Fn(&str, f64) + Send + Sync>;
 
@@ -126,6 +300,7 @@ pub type QueryObserver = Arc<dyn Fn(&str, f64) + Send + Sync>;
 pub struct Client {
     call: Call,
     prefix_call: Option<Call>,
+    prefix_binary: Option<PrefixBinaryCall>,
     free: Free,
     observer: Mutex<Option<QueryObserver>>,
     query_key_limit: usize,
@@ -179,6 +354,10 @@ impl Client {
                     .map_err(|e| Error(e.to_string()))?,
                 prefix_call: library
                     .get::<Call>(b"ts_mooncake_offload_prefix_call")
+                    .ok()
+                    .map(|call| *call),
+                prefix_binary: library
+                    .get::<PrefixBinaryCall>(b"ts_mooncake_offload_prefix_binary_v1")
                     .ok()
                     .map(|call| *call),
                 free: *library
@@ -235,40 +414,12 @@ impl Client {
         request: Vec<u8>,
         decode: impl FnOnce(&[u8]) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        let (host, port) = if metadata && endpoint.starts_with("etcd://") {
-            (endpoint, "")
-        } else {
-            let (host, port) = endpoint
-                .rsplit_once(':')
-                .ok_or_else(|| Error("invalid endpoint".into()))?;
-            if host.is_empty() || port.parse::<u16>().ok().is_none_or(|p| p == 0) {
-                return Err(Error("invalid endpoint".into()));
-            }
-            (host, port)
-        };
-        let host = CString::new(host.trim_start_matches('[').trim_end_matches(']'))
-            .map_err(|e| Error(e.to_string()))?;
-        let port = CString::new(port).map_err(|e| Error(e.to_string()))?;
+        let (host, port) = endpoint_parts(endpoint, metadata)?;
         let request = CString::new(request).map_err(|e| Error(e.to_string()))?;
         // SAFETY: every input outlives the synchronous call. The bridge returns
         // a NUL-terminated allocation freed once through its own allocator.
         let response = unsafe { call(host.as_ptr(), port.as_ptr(), request.as_ptr()) };
-        if response.is_null() {
-            return Err(Error("bridge allocation failed".into()));
-        }
-        struct Response<'a> {
-            ptr: *mut c_char,
-            client: &'a Client,
-        }
-        impl Drop for Response<'_> {
-            fn drop(&mut self) {
-                unsafe { (self.client.free)(self.ptr) };
-            }
-        }
-        let response = Response {
-            ptr: response,
-            client: self,
-        };
+        let response = Response::new(response, self)?;
         decode(unsafe { CStr::from_ptr(response.ptr) }.to_bytes())
     }
 
@@ -366,50 +517,61 @@ impl Client {
             max_batch_objects: usize,
             timeout_ms: u64,
         }
-        #[derive(Deserialize)]
-        struct Row {
-            index: usize,
-            ssd: Vec<Replica>,
-        }
-        #[derive(Deserialize)]
-        struct Reply {
-            objects: Vec<Row>,
-            full_tokens: Vec<i32>,
-            checkpoint_tokens: Vec<i32>,
-            queried_objects: u64,
-            protected_objects: u64,
-            timing_seconds: std::collections::HashMap<String, f64>,
-            error: Option<Value>,
-            remote_error: Option<Value>,
-        }
-        let body = serde_json::to_vec(&Request {
-            mode: "prefix_query",
-            tenant,
-            objects: &query.objects,
-            layouts: &query.layouts,
-            max_batch_objects: query.max_batch_objects,
-            timeout_ms: timeout_ms(timeout)?,
-        })
-        .map_err(|e| Error(e.to_string()))?;
-        let reply: Reply = self.invoke_encoded(
-            endpoint,
-            true,
-            self.prefix_call.unwrap_or(self.call),
-            body,
-            |bytes| {
-                serde_json::from_slice(bytes).map_err(|e| {
-                    let message = serde_json::from_slice::<Value>(bytes)
-                        .ok()
-                        .and_then(|value| {
-                            value
-                                .get("error")
-                                .or_else(|| value.get("remote_error"))
-                                .map(Value::to_string)
-                        });
-                    Error(message.unwrap_or_else(|| e.to_string()))
-                })
-            },
-        )?;
+        let reply = if let Some(call) = self.prefix_binary {
+            let (host, port) = endpoint_parts(endpoint, true)?;
+            let request = encode_prefix_request(query, tenant, timeout)?;
+            let mut size = 0;
+            // SAFETY: the SDK consumes these buffers synchronously. It returns
+            // one allocation and its readable length, released via `free`.
+            let ptr = unsafe {
+                call(
+                    host.as_ptr(),
+                    port.as_ptr(),
+                    request.as_ptr(),
+                    request.len(),
+                    &mut size,
+                )
+            };
+            let response = Response::new(ptr, self)?;
+            if size > 128 * 1024 * 1024 {
+                return Err(Error("oversized prefix binary response".into()));
+            }
+            // SAFETY: `response` owns the SDK's `size` readable bytes.
+            decode_prefix_reply(
+                unsafe { std::slice::from_raw_parts(response.ptr.cast(), size) },
+                query.objects.len(),
+            )?
+        } else {
+            let body = serde_json::to_vec(&Request {
+                mode: "prefix_query",
+                tenant,
+                objects: &query.objects,
+                layouts: &query.layouts,
+                max_batch_objects: query.max_batch_objects,
+                timeout_ms: timeout_ms(timeout)?,
+            })
+            .map_err(|e| Error(e.to_string()))?;
+            self.invoke_encoded::<PrefixReply>(
+                endpoint,
+                true,
+                self.prefix_call.unwrap_or(self.call),
+                body,
+                |bytes| {
+                    serde_json::from_slice(bytes).map_err(|e| {
+                        let message =
+                            serde_json::from_slice::<Value>(bytes)
+                                .ok()
+                                .and_then(|value| {
+                                    value
+                                        .get("error")
+                                        .or_else(|| value.get("remote_error"))
+                                        .map(Value::to_string)
+                                });
+                        Error(message.unwrap_or_else(|| e.to_string()))
+                    })
+                },
+            )?
+        };
         if let Some(error) = reply.error.or(reply.remote_error) {
             return Err(Error(error.to_string()));
         }
@@ -450,7 +612,7 @@ impl Client {
         }
         let mut seen = vec![false; query.objects.len()];
         let mut objects = Vec::with_capacity(reply.objects.len());
-        for Row { index, ssd } in reply.objects {
+        for PrefixRow { index, ssd } in reply.objects {
             let seen = seen
                 .get_mut(index)
                 .ok_or_else(|| Error("invalid prefix object index".into()))?;
@@ -685,6 +847,7 @@ mod tests {
         let client = Client {
             call: rpc,
             prefix_call: Some(rpc),
+            prefix_binary: None,
             free,
             observer: Mutex::new(None),
             query_key_limit: 1024,
@@ -763,6 +926,7 @@ mod tests {
             prefix_query_supported: false,
             call: rpc,
             prefix_call: None,
+            prefix_binary: None,
             free,
             observer: Mutex::new(None),
             query_key_limit: 1024,
@@ -798,6 +962,7 @@ mod tests {
         }
         let client = Arc::new(Client {
             prefix_call: None,
+            prefix_binary: None,
             prefix_query_supported: false,
             call: release,
             free,

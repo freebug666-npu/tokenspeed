@@ -291,22 +291,27 @@ StoragePrefixPlan StorageQueries::ResumablePrefixObjects(const PromptPrefix& pro
             continue;
         }
         const auto grain = store_.Geometry()[group].BlockGranularity();
-        bool bounded = false;
-        sums[group].push_back(0);
-        for (std::int32_t block = 0; block < prompt.max_tokens / grain; ++block) {
+        const bool prefix_closed = store_.Groups()[group].Matcher().IsPrefixClosed();
+        auto& sizes = sums[group];
+        sizes.reserve(static_cast<std::size_t>(upper / grain) + 1);
+        sizes.push_back(0);
+        for (std::int32_t block = 0; block < upper / grain; ++block) {
             const auto& key = keys[group][block];
-            const auto size = cost(key);
-            if (size > std::numeric_limits<std::uint64_t>::max() - sums[group].back())
+            const auto& index = store_.Groups()[group].Index();
+            const bool device = index.Contains(store_.DevicePool(), key);
+            const bool local_host = store_.HostPool() && index.Contains(*store_.HostPool(), key);
+            const auto found = bytes.find(key);
+            const bool host = local_host || found != bytes.end();
+            if (prefix_closed && !device && !host) {
+                upper = block * grain;
+                break;
+            }
+            const auto size = local_host || found == bytes.end() ? 0 : found->second;
+            if (size > std::numeric_limits<std::uint64_t>::max() - sizes.back())
                 throw std::overflow_error("storage prefix cost overflow");
-            sums[group].push_back(sums[group].back() + size);
-            const bool device = contains(key, CacheTier::kDevice);
-            const bool host = contains(key, CacheTier::kHost);
+            sizes.push_back(sizes.back() + size);
             if (!device) missing[group][0].push_back(block);
             if (!host) missing[group][1].push_back(block);
-            if (!bounded && !device && !host && store_.Groups()[group].Matcher().IsPrefixClosed()) {
-                upper = std::min(upper, block * grain);
-                bounded = true;
-            }
         }
     }
     StoragePrefixPlan out;

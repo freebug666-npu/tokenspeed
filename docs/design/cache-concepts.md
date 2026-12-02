@@ -3620,6 +3620,10 @@ reuse local presence checks within the inventory, and recovery matching skips
 boundaries with an unavailable required State before computing the Full and
 window recovery ranges. Later requests check the live cache again.
 
+The Mooncake SDK can exchange the combined prefix request and response with
+TokenSpeed through a versioned binary entry point. The JSON entry points remain
+available on older SDKs and the Master uses the same RPC and lease checks.
+
 For a diagnostic replay, setting `TOKENSPEED_PREFIX_CACHE_DIAGNOSTICS` emits
 one `PrefixCacheDiagnostic` line per successful first admission. The snapshot
 is taken before admission can evict blocks and includes the request ID, actual

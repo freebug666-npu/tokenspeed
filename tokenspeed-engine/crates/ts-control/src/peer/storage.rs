@@ -238,7 +238,7 @@ pub struct LookupPlan {
     /// Resolve available physical keys and already supplied hot pages into one prefix.
     pub resolve: Arc<
         dyn Fn(
-                &HashSet<String>,
+                &dyn Fn(&str) -> bool,
                 &[ts_scheduler::PeerPageSlotView],
             ) -> Result<Option<PrefixPlan>, Error>
             + Send
@@ -284,8 +284,7 @@ impl From<Vec<PrefixPlan>> for LookupPlan {
                     .iter()
                     .find(|p| {
                         p.objects.iter().all(|o| {
-                            hits.contains(&o.key)
-                                || (o.slot >= 0 && reused.contains(&(o.group_id, o.slot)))
+                            hits(&o.key) || (o.slot >= 0 && reused.contains(&(o.group_id, o.slot)))
                         })
                     })
                     .cloned())
@@ -406,22 +405,26 @@ fn combined_query<B: Backend>(
     // A caller may compose Peer coverage after inventory construction. Apply
     // it to this transaction without changing the immutable key indices.
     let reused_pages: HashSet<_> = reused.iter().map(|p| (p.group_id, p.slot)).collect();
-    let supplied: HashSet<_> = plan
-        .objects
-        .iter()
-        .filter(|o| {
-            o.slot >= 0
-                && reused_pages.contains(&(o.group_id, o.slot))
-                && !plan.fallback_tokens.contains_key(&o.key)
-        })
-        .map(|o| o.key.as_str())
-        .collect();
-    let needs_trim = request
-        .layouts
-        .iter()
-        .flat_map(|l| l.full_kv.iter().chain(&l.checkpoints))
-        .flat_map(|entry| &entry.objects)
-        .any(|&i| supplied.contains(request.objects[i as usize].key.as_str()));
+    let supplied: HashSet<_> = if reused_pages.is_empty() {
+        HashSet::new()
+    } else {
+        plan.objects
+            .iter()
+            .filter(|o| {
+                o.slot >= 0
+                    && reused_pages.contains(&(o.group_id, o.slot))
+                    && !plan.fallback_tokens.contains_key(&o.key)
+            })
+            .map(|o| o.key.as_str())
+            .collect()
+    };
+    let needs_trim = !supplied.is_empty()
+        && request
+            .layouts
+            .iter()
+            .flat_map(|l| l.full_kv.iter().chain(&l.checkpoints))
+            .flat_map(|entry| &entry.objects)
+            .any(|&i| supplied.contains(request.objects[i as usize].key.as_str()));
     let mut trimmed;
     let request = if needs_trim {
         trimmed = request.clone();
@@ -451,35 +454,41 @@ fn combined_query<B: Backend>(
             .filter(|r| r.bytes == object.size && !r.endpoint.is_empty())
             .min_by(|a, b| a.endpoint.cmp(&b.endpoint))
             .ok_or_else(|| Error("invalid protected prefix replica".into()))?;
-        if locations.insert(object.key.clone(), replica).is_some() {
+        if locations
+            .insert(object.key.as_str(), Some(replica))
+            .is_some()
+        {
             return Err(Error("duplicate protected prefix result".into()));
         }
     }
-    let available = locations.keys().cloned().collect();
-    let Some(mut selected) = (plan.resolve)(&available, reused)? else {
+    let Some(mut selected) = (plan.resolve)(&|key| locations.contains_key(key), reused)? else {
         return Ok(None);
     };
     let reused: HashSet<_> = reused.iter().map(|p| (p.group_id, p.slot)).collect();
     selected
         .objects
         .retain(|o| o.slot < 0 || !reused.contains(&(o.group_id, o.slot)));
-    let mut unique = BTreeMap::new();
+    let mut unique = Vec::new();
+    let mut bytes = 0u64;
     for object in &selected.objects {
-        let Some(replica) = locations.get(&object.key) else {
+        let Some(replica) = locations.get_mut(object.key.as_str()) else {
             return Err(Error("native prefix selected an unprotected object".into()));
         };
-        unique.insert(object.key.clone(), replica.clone());
+        // Several target ranks can use the same persistent object.
+        if let Some(replica) = replica.take() {
+            bytes = bytes
+                .checked_add(replica.bytes)
+                .ok_or_else(|| Error("prefix byte count overflow".into()))?;
+            unique.push((object.key.clone(), replica));
+        }
     }
-    let bytes = unique
-        .values()
-        .try_fold(0u64, |sum, r| sum.checked_add(r.bytes))
-        .ok_or_else(|| Error("prefix byte count overflow".into()))?;
     if unique.is_empty() || bytes > limits.max_prepare_bytes {
         return Ok(None);
     }
+    unique.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     Ok(Some(Hit {
         plan: selected,
-        unique: unique.into_iter().collect(),
+        unique,
         bytes,
     }))
 }
@@ -556,12 +565,13 @@ fn query_one_inventory<B: Backend>(
             if std::time::Instant::now() >= deadline {
                 break;
             }
-            let potential: HashSet<String> = inventory
-                .keys()
-                .filter(|key| !checked.contains(*key) || locations.contains_key(*key))
-                .cloned()
-                .collect();
-            possible = (plan.resolve)(&potential, reused)?;
+            possible = (plan.resolve)(
+                &|key| {
+                    inventory.contains_key(key)
+                        && (!checked.contains(key) || locations.contains_key(key))
+                },
+                reused,
+            )?;
         }
         let Some(candidate) = possible.as_ref() else {
             break;
@@ -707,8 +717,7 @@ fn query_one_inventory<B: Backend>(
     // rows. Querying never pins local KV; eviction during I/O must not turn an
     // optimistic plan into a published hit. This also recovers a shorter fully
     // confirmed checkpoint if the query deadline expired between RPCs.
-    let available = locations.keys().cloned().collect();
-    let selected = (plan.resolve)(&available, reused)?;
+    let selected = (plan.resolve)(&|key| locations.contains_key(key), reused)?;
     let Some(mut selected) = selected else {
         return Ok(None);
     };
@@ -1077,17 +1086,14 @@ impl LookupContext {
                             logical.key.page_offset,
                             template.key_rank,
                         );
-                        let index = if let Some(&index) = object_indices.get(&key) {
-                            index
-                        } else {
+                        let index = *object_indices.entry(key).or_insert_with_key(|key| {
                             let index = request.objects.len() as u32;
-                            object_indices.insert(key.clone(), index);
                             request.objects.push(offload::PrefixObject {
                                 key: key.clone(),
                                 size: template.object.bytes,
                             });
                             descriptions.push(Object {
-                                key,
+                                key: key.clone(),
                                 slot: logical.slot,
                                 rank: template.object.rank,
                                 group_id: template.object.group_id,
@@ -1095,7 +1101,7 @@ impl LookupContext {
                                 fragments: template.object.fragments.clone(),
                             });
                             index
-                        };
+                        });
                         if request.objects[index as usize].size != template.object.bytes {
                             return Err(Error("conflicting persistent object sizes".into()));
                         }
@@ -1181,7 +1187,7 @@ impl LookupContext {
                             || dep
                                 .indices
                                 .iter()
-                                .all(|&i| available.contains(&query_keys[i as usize]))
+                                .all(|&i| available(&query_keys[i as usize]))
                         {
                             hits.push(logical.key.clone());
                             costs.push(if supplied { 0 } else { dep.bytes });
@@ -1216,7 +1222,7 @@ impl LookupContext {
                                 dependency.key.page_offset,
                                 template.key_rank,
                             );
-                            if !available.contains(&key) {
+                            if !available(&key) {
                                 return Err(Error(
                                     "native match requires an unavailable dependency".into(),
                                 ));
