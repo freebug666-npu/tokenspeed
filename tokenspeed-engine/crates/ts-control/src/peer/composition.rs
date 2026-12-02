@@ -76,6 +76,16 @@ struct Landing {
     end: i32,
     parts: HashMap<PeerLeaseView, Part>,
     frozen: bool,
+    storage: PeerLeaseView,
+    hot_end: i32,
+    started_us: i64,
+    storage_terminal_us: Option<i64>,
+}
+pub(super) struct StorageRestore {
+    pub request: String,
+    pub tokens: u64,
+    pub seconds: f64,
+    pub complete: bool,
 }
 #[derive(Default)]
 pub(super) struct Landings {
@@ -91,6 +101,7 @@ impl Landings {
         &mut self,
         fetches: &[PeerFetchView],
         layout: &Contract,
+        now_us: i64,
     ) -> Result<HashSet<u64>, PeerError> {
         let mut requests = HashMap::<&str, Vec<&PeerFetchView>>::new();
         for fetch in fetches {
@@ -157,6 +168,15 @@ impl Landings {
                     end: primary.end_tokens,
                     parts: states,
                     frozen: false,
+                    storage: primary.lease.clone(),
+                    hot_end: parts
+                        .iter()
+                        .filter(|f| !f.holder.starts_with("l3@"))
+                        .map(|f| f.end_tokens)
+                        .max()
+                        .unwrap_or(primary.begin_tokens),
+                    started_us: now_us,
+                    storage_terminal_us: None,
                 },
             );
         }
@@ -164,8 +184,9 @@ impl Landings {
     }
     /// Unknown v1 retirement freezes the entire grant. Never publish a partial
     /// hit or retire the final target hold while either protocol can still write.
-    pub fn advance(&mut self, round: &mut PeerRound) -> Result<(), PeerError> {
+    pub fn advance(&mut self, round: &mut PeerRound) -> Result<Vec<StorageRestore>, PeerError> {
         let mut joined = Vec::new();
+        let mut restores = Vec::new();
         for event in std::mem::take(&mut round.events) {
             if !matches!(
                 event.kind,
@@ -216,6 +237,9 @@ impl Landings {
                 }
                 _ => unreachable!(),
             }
+            if event.lease == group.storage && matches!(part.state, State::Retired(_)) {
+                group.storage_terminal_us.get_or_insert(event.terminal_us);
+            }
             if group
                 .parts
                 .values()
@@ -235,6 +259,24 @@ impl Landings {
                         .landed
                         .push((group.request.clone(), group.begin, group.end));
                 }
+                restores.push(StorageRestore {
+                    request: group.request.clone(),
+                    tokens: if ok {
+                        group
+                            .end
+                            .saturating_sub(group.hot_end.max(group.begin))
+                            .max(0) as u64
+                    } else {
+                        0
+                    },
+                    seconds: group
+                        .storage_terminal_us
+                        .expect("storage part retired")
+                        .saturating_sub(group.started_us)
+                        .max(0) as f64
+                        / 1e6,
+                    complete: ok,
+                });
                 joined.push(PeerEventView {
                     kind: if group.frozen {
                         PeerEventKind::TargetRetired
@@ -249,7 +291,7 @@ impl Landings {
             }
         }
         round.events.extend(joined);
-        Ok(())
+        Ok(restores)
     }
 }
 
@@ -272,6 +314,10 @@ mod tests {
                 begin: 0,
                 end: 32,
                 frozen: false,
+                storage: lease(2),
+                hot_end: 16,
+                started_us: 100,
+                storage_terminal_us: None,
                 parts: [
                     (
                         lease(1),
@@ -347,6 +393,68 @@ mod tests {
                 assert!(joined.owners.is_empty());
             }
         }
+    }
+    #[test]
+    fn storage_observation_waits_for_both_protocols_and_excludes_hot_tokens() {
+        for storage_first in [true, false] {
+            for hot_ok in [true, false] {
+                for storage_ok in [true, false] {
+                    let mut joined = landing();
+                    let mut hot =
+                        completion(1, PeerEventKind::FetchDone, if hot_ok { 16 } else { 0 });
+                    hot.terminal_us = 600;
+                    let mut storage =
+                        completion(2, PeerEventKind::FetchDone, if storage_ok { 32 } else { 0 });
+                    storage.terminal_us = 400;
+                    let events = if storage_first {
+                        [storage, hot]
+                    } else {
+                        [hot, storage]
+                    };
+                    let mut first = PeerRound {
+                        events: vec![events[0].clone()],
+                        ..Default::default()
+                    };
+                    assert!(joined.advance(&mut first).unwrap().is_empty());
+                    assert!(first.events.is_empty());
+                    let mut last = PeerRound {
+                        events: vec![events[1].clone()],
+                        ..Default::default()
+                    };
+                    let observations = joined.advance(&mut last).unwrap();
+                    assert_eq!(observations.len(), 1);
+                    let observed = &observations[0];
+                    assert_eq!(observed.request, "r");
+                    assert_eq!(observed.complete, hot_ok && storage_ok);
+                    assert_eq!(observed.tokens, if hot_ok && storage_ok { 16 } else { 0 });
+                    assert_eq!(observed.seconds, 0.0003);
+                    assert!(joined
+                        .advance(&mut PeerRound::default())
+                        .unwrap()
+                        .is_empty());
+                }
+            }
+        }
+    }
+    #[test]
+    fn storage_only_observation_excludes_the_local_prefix() {
+        let mut joined = landing();
+        let group = joined.groups.get_mut(&lease(2)).unwrap();
+        group.parts.remove(&lease(1));
+        group.begin = 8;
+        group.hot_end = 8;
+        joined.owners.remove(&lease(1));
+        let mut storage = completion(2, PeerEventKind::FetchDone, 32);
+        storage.terminal_us = 400;
+        let mut round = PeerRound {
+            events: vec![storage],
+            ..Default::default()
+        };
+        let observations = joined.advance(&mut round).unwrap();
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0].tokens, 24);
+        assert_eq!(observations[0].seconds, 0.0003);
+        assert!(observations[0].complete);
     }
     #[test]
     fn retired_failure_waits_for_the_other_writer() {

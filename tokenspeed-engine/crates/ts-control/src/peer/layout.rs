@@ -1410,23 +1410,23 @@ mod tests {
         assert!(!covers_interval(&contract(8), 0, 4, &hot.destinations));
         assert!(covers_subset(&contract(8), 0, 4, &hot.destinations));
         let partials = Landings::default()
-            .register(&[hot.clone(), storage.clone()], &contract(8))
+            .register(&[hot.clone(), storage.clone()], &contract(8), 0)
             .unwrap();
         assert_eq!(partials.into_iter().collect::<Vec<_>>(), vec![1]);
         let mut missing = storage.clone();
         missing.destinations.pop();
         assert!(Landings::default()
-            .register(&[hot.clone(), missing], &contract(8))
+            .register(&[hot.clone(), missing], &contract(8), 0)
             .is_err());
         let mut overlap = storage.clone();
         overlap.destinations.push(page(0, 0, 1));
         assert!(Landings::default()
-            .register(&[hot.clone(), overlap], &contract(8))
+            .register(&[hot.clone(), overlap], &contract(8), 0)
             .is_err());
         let mut stale_state = storage.clone();
         stale_state.destinations[1].slot = 0;
         assert!(Landings::default()
-            .register(&[hot, stale_state], &contract(8))
+            .register(&[hot, stale_state], &contract(8), 0)
             .is_err());
     }
 

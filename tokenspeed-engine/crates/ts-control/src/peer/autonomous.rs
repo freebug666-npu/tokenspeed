@@ -340,7 +340,14 @@ impl Peer {
             Driver::Background(_) => None,
         };
         control.advance(versioned, scheduler, reads.as_deref(), &mut round)?;
-        self.composed.advance(&mut round)?;
+        for restore in self.composed.advance(&mut round)? {
+            if self.member == 0 {
+                if let Some(metrics) = &self.metrics {
+                    metrics.storage_restore(restore.tokens, restore.seconds, restore.complete);
+                }
+                tracing::info!(event="ts_l3_restore_finished", rid=%restore.request, restored_tokens=restore.tokens, elapsed_s=restore.seconds, success=restore.complete);
+            }
+        }
         Ok(round)
     }
     /// Consume results already completed by the protocol owner.
@@ -424,7 +431,9 @@ impl Peer {
             .map(|v| v.lock())
             .filter(|v| v.reader())
         {
-            let partials = self.composed.register(&fetches, &reader.layout.contract)?;
+            let partials = self
+                .composed
+                .register(&fetches, &reader.layout.contract, now_us)?;
             let (storage_fetches, peer_fetches): (Vec<_>, Vec<_>) = fetches
                 .into_iter()
                 .partition(|f| f.holder.starts_with("l3@"));

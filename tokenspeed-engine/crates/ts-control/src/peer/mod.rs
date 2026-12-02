@@ -887,7 +887,9 @@ impl Protocol {
                 let landing = &self.landings[key];
                 landing.done() == Some(landing.fetch().end_tokens)
             });
-            if self.member == 0 {
+            // Registered Peer transfers are joined outside this legacy protocol.
+            // Their composition owner observes success after both protocols retire.
+            if self.member == 0 && self.storage_layout.is_none() {
                 let storage: Vec<_> = keys
                     .iter()
                     .map(|key| &self.landings[key])
@@ -943,7 +945,7 @@ impl Protocol {
                 lease,
                 dispatch_us: device_times.unwrap_or_default().0,
                 writable_us: device_times.unwrap_or_default().1,
-                terminal_us: device_times.map_or(0, |_| terminal_us),
+                terminal_us,
                 request_id: request,
                 num_tokens,
                 ..empty_event()

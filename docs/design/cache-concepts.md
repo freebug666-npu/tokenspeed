@@ -39,6 +39,10 @@ Peer prefix in a combined landing; it is not multiplied by cache groups or TP
 shards. Failed or cancelled groups contribute no successful recovered tokens.
 The storage recovery duration covers its preparation, transfer and release
 confirmation, separately from lookup and from a concurrent hot Peer transfer.
+When registered Peer and storage reads use separate protocols, their composition
+owner emits these observations only after both retire. The storage protocol's
+partial completion must neither count the hot prefix nor claim success before
+the registered Peer operation finishes.
 
 The native inventory exports checkpoint-only requirements without repeating
 Full history at every candidate. Locally resident objects and confirmed Peer

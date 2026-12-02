@@ -133,7 +133,8 @@ impl Group {
                     },
                 )
                 .unwrap();
-                peer.enable_versioned(layout.clone(), name.clone(), 1, channel.take(), 0).unwrap();
+                peer.enable_versioned(layout.clone(), name.clone(), 1, channel.take(), 0)
+                    .unwrap();
                 Node { peer, scheduler }
             })
             .collect();
@@ -273,6 +274,31 @@ fn check_landing(hot: bool, missing: bool, fail_storage: bool, cross_layout: boo
             fail_storage,
         }),
     );
+    let metrics_dir = std::env::temp_dir().join(format!(
+        "ts-versioned-storage-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&metrics_dir).unwrap();
+    let exporter = ts_metrics::Exporter::new(&ts_metrics::MetricsConfig {
+        prometheus_dir: Some(metrics_dir.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let logical = Arc::new(ts_metrics::PeerMetrics::new(
+        &exporter,
+        &ts_metrics::EngineLabels {
+            model_name: "test".into(),
+            app_key: String::new(),
+            dp_rank: 0,
+        },
+    ));
+    for node in &mut reader.nodes {
+        node.peer.set_metrics(Some(logical.clone()), None);
+    }
     let layouts: Vec<_> = (0..8)
         .map(|rank| HostLayout {
             groups: vec![GroupLayout {
@@ -356,8 +382,8 @@ fn check_landing(hot: bool, missing: bool, fail_storage: bool, cross_layout: boo
                 max_source_batches: 1,
             },
             max_records: 8,
-                    query_workers: 2,
-                    query_timeout: Duration::from_secs(2),
+            query_workers: 2,
+            query_timeout: Duration::from_secs(2),
             min_extra_tokens: GRAIN,
             record_lifetime: Duration::from_secs(10),
         },
@@ -481,6 +507,65 @@ fn check_landing(hot: bool, missing: bool, fail_storage: bool, cross_layout: boo
     for node in &reader.nodes {
         assert_eq!(node.peer.num_landings(), 0);
     }
+    let output = std::process::Command::new(std::env::var("PYO3_PYTHON").unwrap_or_else(|_| "python3".into()))
+        .args(["-c", "import sys;from prometheus_client import CollectorRegistry,generate_latest,multiprocess;r=CollectorRegistry();multiprocess.MultiProcessCollector(r,path=sys.argv[1]);print(generate_latest(r).decode())"])
+        .arg(&metrics_dir).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    let sum = |name: &str, labels: &[&str]| -> f64 {
+        text.lines()
+            .filter(|line| {
+                line.starts_with(&format!("{name}{{"))
+                    && labels.iter().all(|label| line.contains(label))
+            })
+            .map(|line| {
+                line.split_whitespace()
+                    .last()
+                    .unwrap()
+                    .parse::<f64>()
+                    .unwrap()
+            })
+            .sum()
+    };
+    let succeeded = !missing && !fail_storage;
+    let tokens = if succeeded {
+        if hot {
+            GRAIN
+        } else {
+            2 * GRAIN
+        }
+    } else {
+        0
+    };
+    assert_eq!(
+        sum("tokenspeed:l3_restored_tokens_sum", &[]),
+        tokens as f64,
+        "{text}"
+    );
+    assert_eq!(
+        sum("tokenspeed:l3_restored_tokens_count", &[]),
+        if succeeded { 1.0 } else { 0.0 },
+        "{text}"
+    );
+    for outcome in ["ok", "failed"] {
+        let count = f64::from(!missing && (outcome == "ok") == !fail_storage);
+        assert_eq!(
+            sum(
+                "tokenspeed:peer_stage_seconds_count",
+                &["stage=\"l3_restore\"", &format!("outcome=\"{outcome}\"")]
+            ),
+            count,
+            "{text}"
+        );
+    }
+    drop(reader);
+    drop(logical);
+    drop(exporter);
+    std::fs::remove_dir_all(metrics_dir).unwrap();
 }
 
 #[test]
@@ -527,10 +612,13 @@ fn versioned_reader_exits_an_unanswered_l3_lookup_without_metrics() {
         assert_eq!(node.scheduler.lock().peer_stats().looking_requests, 0);
     }
     for node in &reader.nodes {
-        node.scheduler.lock().advance(&[
-            event(ForwardEventKind::ExtendResult, "unanswered", vec![7]),
-            event(ForwardEventKind::Abort, "unanswered", vec![]),
-        ]).unwrap();
+        node.scheduler
+            .lock()
+            .advance(&[
+                event(ForwardEventKind::ExtendResult, "unanswered", vec![7]),
+                event(ForwardEventKind::Abort, "unanswered", vec![]),
+            ])
+            .unwrap();
     }
     reader.round(true);
 }
