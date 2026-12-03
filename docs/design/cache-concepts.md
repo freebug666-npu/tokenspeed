@@ -3639,6 +3639,13 @@ logical slots. Weight and reader-generation checks prevent using another layout'
 routes. Prefix availability, provider liveness and read protection are checked
 for each request through the normal query path.
 
+Physical object deduplication uses exact family/content ordinals. A dense
+Cartesian space uses an array only when its slot count fits the existing
+physical-object workspace; sparse spaces retain a hash map. The first insertion
+still defines each wire index, including when layouts share an object. This
+reduces request construction work without caching presence or assuming where
+Full or State dependencies will be missing.
+
 A direct landing may reuse the reader's complete local prefix and explicitly
 owned Peer pages. Incidental per-group Device/Host hits above that prefix are
 not protected foreign sources: the query must confirm their L3 objects too,

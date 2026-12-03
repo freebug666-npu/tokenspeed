@@ -228,6 +228,36 @@ type IndexedResolver = dyn Fn(
     + Send
     + Sync;
 
+/// Exact request-local ordinals, with dense storage only within the existing
+/// object's workspace budget. Sparse identity spaces retain the hash map.
+enum ObjectOrdinals {
+    Dense { stride: usize, values: Vec<u32> },
+    Sparse(HashMap<(u32, u32), u32>),
+}
+impl ObjectOrdinals {
+    fn new(families: usize, contents: usize, expected: usize) -> Self {
+        match families.checked_mul(contents) {
+            Some(size) if size <= expected && size > 0 => Self::Dense {
+                stride: contents,
+                values: vec![u32::MAX; size],
+            },
+            _ => Self::Sparse(HashMap::with_capacity(expected)),
+        }
+    }
+    fn get_or_insert_with(&mut self, key: (u32, u32), make: impl FnOnce() -> u32) -> u32 {
+        match self {
+            Self::Dense { stride, values } => {
+                let value = &mut values[key.0 as usize * *stride + key.1 as usize];
+                if *value == u32::MAX {
+                    *value = make();
+                }
+                *value
+            }
+            Self::Sparse(values) => *values.entry(key).or_insert_with(make),
+        }
+    }
+}
+
 /// One linear object inventory and the native matcher's interpretation of hits.
 pub struct LookupPlan {
     request: Option<offload::PrefixQuery>,
@@ -1178,7 +1208,41 @@ impl LookupContext {
                     .or_insert(next)
             })
             .collect();
-        let mut object_indices = HashMap::new();
+        let source_family_ids: Vec<HashMap<_, Vec<u32>>> = sources
+            .iter()
+            .map(|source| {
+                source
+                    .groups
+                    .iter()
+                    .map(|(&group, templates)| {
+                        (
+                            group,
+                            templates
+                                .iter()
+                                .map(|t| {
+                                    let next = families.len() as u32;
+                                    *families
+                                        .entry((source.prefix.as_ref(), t.key_group, t.key_rank))
+                                        .or_insert(next)
+                                })
+                                .collect(),
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
+        let physical_counts: Vec<usize> = sources
+            .iter()
+            .map(|source| {
+                metadata
+                    .objects
+                    .iter()
+                    .map(|o| source.physical[&o.key.group_id].len())
+                    .sum()
+            })
+            .collect();
+        let mut object_indices =
+            ObjectOrdinals::new(families.len(), contents.len(), physical_counts.iter().sum());
         let mut key_components = Vec::new();
         let mut indexed_slots = Vec::new();
         let mut descriptions = Vec::new();
@@ -1205,35 +1269,13 @@ impl LookupContext {
             .collect();
         let mut choices = Vec::<Vec<Dependencies>>::new();
         for (source_index, source) in sources.iter().enumerate() {
-            let physical_count: usize = metadata
-                .objects
-                .iter()
-                .map(|o| source.physical[&o.key.group_id].len())
-                .sum();
+            let physical_count = physical_counts[source_index];
             request.objects.reserve(physical_count);
             indexed_slots.reserve(physical_count);
             descriptions.reserve(physical_count);
-            object_indices.reserve(physical_count);
             let mut dependencies = Vec::with_capacity(metadata.objects.len());
             let mut full = BTreeMap::<i32, Vec<u32>>::new();
-            let family_ids: HashMap<_, Vec<u32>> = source
-                .groups
-                .iter()
-                .map(|(&group, templates)| {
-                    (
-                        group,
-                        templates
-                            .iter()
-                            .map(|t| {
-                                let next = families.len() as u32;
-                                *families
-                                    .entry((source.prefix.as_ref(), t.key_group, t.key_rank))
-                                    .or_insert(next)
-                            })
-                            .collect(),
-                    )
-                })
-                .collect();
+            let family_ids = &source_family_ids[source_index];
             for (logical_index, logical) in metadata.objects.iter().enumerate() {
                 let group = logical.key.group_id;
                 let is_state = state_groups.contains(&group);
@@ -1255,7 +1297,7 @@ impl LookupContext {
                     for &t in physical {
                         let template = &templates[t];
                         let identity = (family_ids[t], content_indices[logical_index]);
-                        let index = *object_indices.entry(identity).or_insert_with(|| {
+                        let index = object_indices.get_or_insert_with(identity, || {
                             key_components.push((
                                 source_prefixes[source_index],
                                 hash,
@@ -1710,7 +1752,10 @@ impl Hit {
                 if !available.contains(&(rank, destination.group_id, destination.slot)) {
                     return Err(Error(format!(
                         "admitted destination missing from storage plan: rank={rank} group={} slot={} boundary={} planned_objects={}",
-                        destination.group_id, destination.slot, self.plan.num_tokens, self.plan.objects.len()
+                        destination.group_id,
+                        destination.slot,
+                        self.plan.num_tokens,
+                        self.plan.objects.len()
                     )));
                 }
             }
@@ -2113,6 +2158,38 @@ mod tests {
     };
     use ts_scheduler::PeerPageView;
 
+    #[test]
+    fn object_ordinals_preserve_exact_identity_and_first_insertion() {
+        for (families, contents, expected) in [(3, 17, 51), (1000, 2000, 100)] {
+            let mut ordinals = ObjectOrdinals::new(families, contents, expected);
+            let mut reference = HashMap::new();
+            let mut created = 0;
+            for round in 0..3 {
+                for content in (0..17).rev() {
+                    for family in [2, 0, 1, 0] {
+                        let key = (family, content);
+                        let next = reference.len() as u32;
+                        let wanted = *reference.entry(key).or_insert(next);
+                        let got = ordinals.get_or_insert_with(key, || {
+                            created += 1;
+                            next
+                        });
+                        assert_eq!(got, wanted, "round={round} key={key:?}");
+                    }
+                }
+            }
+            assert_eq!(created, reference.len());
+        }
+        // An overflowing or empty Cartesian space must not allocate a dense
+        // table or turn unrelated pairs into the same identity.
+        for (families, contents) in [(usize::MAX, 2), (0, 0)] {
+            let mut values = ObjectOrdinals::new(families, contents, 0);
+            assert_eq!(values.get_or_insert_with((0, 0), || 7), 7);
+            assert_eq!(values.get_or_insert_with((1, 0), || 9), 9);
+            assert_eq!(values.get_or_insert_with((0, 0), || 11), 7);
+        }
+    }
+
     // Substitute only the remote storage provider. Source bytes are copied by
     // the same scatter planner used for native reads, using a real CPU arena.
     #[derive(Default)]
@@ -2302,14 +2379,16 @@ mod tests {
         let jobs = prepare_jobs(objects.clone(), automatic).unwrap();
         assert_eq!(jobs.len(), 2);
         assert_eq!(jobs[0].2, vec![203 * 1024 * 1024]);
-        assert!(prepare_jobs(
-            objects.clone(),
-            Limits {
-                max_source_batch_bytes: 128 * 1024 * 1024,
-                ..automatic
-            }
-        )
-        .is_err());
+        assert!(
+            prepare_jobs(
+                objects.clone(),
+                Limits {
+                    max_source_batch_bytes: 128 * 1024 * 1024,
+                    ..automatic
+                }
+            )
+            .is_err()
+        );
         assert_eq!(
             prepare_jobs(
                 objects.clone(),
@@ -2322,14 +2401,16 @@ mod tests {
             .len(),
             1
         );
-        assert!(prepare_jobs(
-            objects,
-            Limits {
-                max_source_batches: 1,
-                ..automatic
-            }
-        )
-        .is_err());
+        assert!(
+            prepare_jobs(
+                objects,
+                Limits {
+                    max_source_batches: 1,
+                    ..automatic
+                }
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -2345,12 +2426,13 @@ mod tests {
         assert_eq!(hit.plan.objects.len(), 2);
         assert!(hit.plan.objects.iter().all(|object| object.group_id == 0));
         let hit = query(&backend, &[plan(2)], LIMITS).unwrap().unwrap();
-        assert!(hit
-            .restrict_to(&[ts_scheduler::PeerPageSlotView {
+        assert!(
+            hit.restrict_to(&[ts_scheduler::PeerPageSlotView {
                 group_id: 9,
                 slot: 0
             }])
-            .is_err());
+            .is_err()
+        );
     }
 
     #[test]
@@ -2701,38 +2783,44 @@ mod tests {
     #[test]
     fn bounded_queries_and_prepares_reject_before_staging() {
         let backend = store();
-        assert!(query(
-            &backend,
-            &[plan(1)],
-            Limits {
-                max_query_keys: 1,
-                ..LIMITS
-            }
-        )
-        .is_err());
+        assert!(
+            query(
+                &backend,
+                &[plan(1)],
+                Limits {
+                    max_query_keys: 1,
+                    ..LIMITS
+                }
+            )
+            .is_err()
+        );
         assert!(query(&backend, &[plan(1), plan(1)], LIMITS).is_err());
-        assert!(query(
-            &backend,
-            &[plan(1)],
-            Limits {
-                max_prepare_bytes: 31,
-                ..LIMITS
-            }
-        )
-        .unwrap()
-        .is_none());
+        assert!(
+            query(
+                &backend,
+                &[plan(1)],
+                Limits {
+                    max_prepare_bytes: 31,
+                    ..LIMITS
+                }
+            )
+            .unwrap()
+            .is_none()
+        );
         let hit = query(&backend, &[plan(1)], LIMITS).unwrap().unwrap();
         let budget = SourceBudget::new(64).unwrap();
-        assert!(prepare(
-            &backend,
-            hit,
-            Limits {
-                max_source_batches: 1,
-                ..LIMITS
-            },
-            &budget
-        )
-        .is_err());
+        assert!(
+            prepare(
+                &backend,
+                hit,
+                Limits {
+                    max_source_batches: 1,
+                    ..LIMITS
+                },
+                &budget
+            )
+            .is_err()
+        );
         assert_eq!(backend.state.lock().unwrap().calls, 0);
         assert_eq!(budget.usage(), (0, 0));
     }
@@ -2753,9 +2841,11 @@ mod tests {
             .values
             .insert("private-state".into(), ("owner-b".into(), vec![22; 16]));
         // Full in Decode's layout plus State in Prefill's layout is not a checkpoint.
-        assert!(query(&backend, &[private, shared], LIMITS)
-            .unwrap()
-            .is_none());
+        assert!(
+            query(&backend, &[private, shared], LIMITS)
+                .unwrap()
+                .is_none()
+        );
     }
     #[test]
     fn sliced_network_bytes_do_not_reduce_source_staging_budget() {
