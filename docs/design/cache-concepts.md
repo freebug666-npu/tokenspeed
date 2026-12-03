@@ -69,6 +69,8 @@ must still be present before a hit is usable. Admission counts and group
 membership are computed once per logical inventory, rather than once per rank.
 Query objects contain identities and sizes; field slices and transfer objects
 are materialized only for the selected complete checkpoint.
+Landing coordinates share the immutable RPC request's key storage; they do not
+retain another key handle and byte count for every physical rank object.
 Adjacent objects reuse the exact preceding hash identity during export and
 interning. Logical dependency lookup uses the same bounded ordinal workspace;
 neither optimization retains data across requests or guesses missing objects.

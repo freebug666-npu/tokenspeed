@@ -65,10 +65,10 @@ pub struct Object {
 }
 
 /// Identity and size needed to query an object, without a transfer description.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QueryObject {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueryObject<'a> {
     /// Persistent namespace, content and shard identity.
-    pub key: offload::PrefixKey,
+    pub key: &'a offload::PrefixKey,
     /// Representative reader of this physical object.
     pub rank: usize,
     /// Cache group index in the reader layout.
@@ -78,15 +78,48 @@ pub struct QueryObject {
     /// Expected packed source size.
     pub bytes: u64,
 }
-impl From<&Object> for QueryObject {
-    fn from(object: &Object) -> Self {
-        Self {
-            key: object.key.clone(),
-            rank: object.rank,
-            group_id: object.group_id,
-            slot: object.slot,
-            bytes: object.bytes,
-        }
+#[derive(Debug, Clone, Copy)]
+struct QueryTag {
+    rank: usize,
+    group_id: u32,
+    slot: i32,
+}
+
+/// Logical landing information borrowing the request's single key inventory.
+pub struct QueryInventory {
+    request: Arc<offload::PrefixQuery>,
+    tags: Vec<QueryTag>,
+}
+impl QueryInventory {
+    fn new(request: Arc<offload::PrefixQuery>, tags: Vec<QueryTag>) -> Self {
+        assert_eq!(
+            request.objects.len(),
+            tags.len(),
+            "query landing tags match object identities"
+        );
+        Self { request, tags }
+    }
+    /// Number of physical objects in query order.
+    pub fn len(&self) -> usize {
+        self.tags.len()
+    }
+    /// Whether there are no physical dependencies.
+    pub fn is_empty(&self) -> bool {
+        self.tags.is_empty()
+    }
+    /// Borrow identities and their representative landing coordinates.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = QueryObject<'_>> {
+        self.request
+            .objects
+            .iter()
+            .zip(&self.tags)
+            .map(|(object, tag)| QueryObject {
+                key: &object.key,
+                rank: tag.rank,
+                group_id: tag.group_id,
+                slot: tag.slot,
+                bytes: object.size,
+            })
     }
 }
 
@@ -385,7 +418,7 @@ fn checkpoint_indices<'a>(
 
 /// One linear object inventory and the native matcher's interpretation of hits.
 pub struct LookupPlan {
-    request: Option<offload::PrefixQuery>,
+    request: Option<Arc<offload::PrefixQuery>>,
     indexed_slots: Vec<(u32, i32)>,
     indexed_resolve: Option<Arc<IndexedResolver>>,
     /// Build the sparse inventory only when the complete boundary is unavailable.
@@ -394,7 +427,7 @@ pub struct LookupPlan {
     /// Absolute logical bound of this inventory, including its resource budget.
     pub max_tokens: i32,
     /// Physical objects in logical prefix order, possibly shared across ranks.
-    pub objects: Vec<QueryObject>,
+    pub objects: QueryInventory,
     /// Checkpoint bounds for the legacy per-key query path.
     pub fallback_tokens: HashMap<String, Checkpoint>,
     /// Prefix-closed Full groups; sliding-window holes do not bound State search.
@@ -402,7 +435,7 @@ pub struct LookupPlan {
     /// Resolve available physical keys and already supplied hot pages into one prefix.
     pub resolve: Arc<
         dyn Fn(
-                &[QueryObject],
+                &QueryInventory,
                 &dyn Fn(&str) -> bool,
                 &[ts_scheduler::PeerPageSlotView],
             ) -> Result<Option<PrefixPlan>, Error>
@@ -433,6 +466,19 @@ impl From<Vec<PrefixPlan>> for LookupPlan {
                     });
             }
         }
+        let mut request = offload::PrefixQuery::default();
+        let mut tags = Vec::new();
+        for object in candidates.iter().flat_map(|p| &p.objects) {
+            request.objects.push(offload::PrefixObject {
+                key: object.key.clone(),
+                size: object.bytes,
+            });
+            tags.push(QueryTag {
+                rank: object.rank,
+                group_id: object.group_id,
+                slot: object.slot,
+            });
+        }
         Self {
             request: None,
             indexed_slots: Vec::new(),
@@ -440,10 +486,7 @@ impl From<Vec<PrefixPlan>> for LookupPlan {
             recovery: None,
             history: None,
             max_tokens: candidates.iter().map(|p| p.num_tokens).max().unwrap_or(0),
-            objects: candidates
-                .iter()
-                .flat_map(|p| p.objects.iter().map(QueryObject::from))
-                .collect(),
+            objects: QueryInventory::new(Arc::new(request), tags),
             fallback_tokens,
             full_history_groups: HashSet::new(),
             resolve: Arc::new(move |_, hits, reused| {
@@ -695,7 +738,7 @@ fn query_one_inventory<B: Backend>(
     let mut keys = Vec::new();
     let mut inventory: HashMap<String, ObjectIndex> = HashMap::new();
     let mut checkpoint_families: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
-    for object in &plan.objects {
+    for object in plan.objects.iter() {
         if is_reused(object.group_id, object.slot) {
             continue;
         }
@@ -1443,7 +1486,7 @@ impl LookupContext {
         request.objects.reserve(total_physical);
         let mut key_components = Vec::with_capacity(total_physical);
         let mut indexed_slots = Vec::with_capacity(total_physical);
-        let mut descriptions = Vec::with_capacity(total_physical);
+        let mut query_tags = Vec::with_capacity(total_physical);
         let mut prefix_names = Vec::<Arc<str>>::new();
         let mut prefix_ids = HashMap::new();
         let source_prefixes: Vec<_> = sources
@@ -1495,18 +1538,15 @@ impl LookupContext {
                                 hash,
                                 template.suffixes[suffix].2,
                             ));
-                            let key: offload::PrefixKey = "".into();
                             let index = request.objects.len() as u32;
                             request.objects.push(offload::PrefixObject {
-                                key: key.clone(),
+                                key: "".into(),
                                 size: template.object.bytes,
                             });
-                            descriptions.push(QueryObject {
-                                key,
+                            query_tags.push(QueryTag {
                                 slot: logical.slot,
                                 rank: template.object.rank,
                                 group_id: template.object.group_id,
-                                bytes: template.object.bytes,
                             });
                             indexed_slots.push((logical.key.group_id, logical.slot));
                             index
@@ -1576,20 +1616,13 @@ impl LookupContext {
             });
         }
         let key_table_started = Instant::now();
-        for ((object, description), key) in
-            request
-                .objects
-                .iter_mut()
-                .zip(&mut descriptions)
-                .zip(offload::PrefixKey::indexed(
-                    prefix_names,
-                    hash_names,
-                    suffix_names,
-                    key_components,
-                )?)
-        {
-            object.key = key.clone();
-            description.key = key;
+        for (object, key) in request.objects.iter_mut().zip(offload::PrefixKey::indexed(
+            prefix_names,
+            hash_names,
+            suffix_names,
+            key_components,
+        )?) {
+            object.key = key;
         }
         let key_table_ms = key_table_started.elapsed().as_secs_f64() * 1000.;
         // The final transfer plan is materialized only for the selected hit.
@@ -1728,18 +1761,23 @@ impl LookupContext {
             }
             Ok(best)
         });
+        let request = Arc::new(request);
+        let objects = QueryInventory::new(request.clone(), query_tags);
         Ok(LookupPlan {
             request: Some(request),
             indexed_slots,
             indexed_resolve: Some(indexed_resolve.clone()),
-            objects: descriptions,
+            objects,
             recovery: None,
             history: None,
             max_tokens: boundary,
             fallback_tokens: HashMap::new(),
             full_history_groups,
             resolve: Arc::new(move |inventory, available, reused| {
-                indexed_resolve(&|index| available(inventory[index].key.as_str()), reused)
+                indexed_resolve(
+                    &|index| available(inventory.request.objects[index].key.as_str()),
+                    reused,
+                )
             }),
         })
     }
@@ -2371,6 +2409,53 @@ mod tests {
         read::{Arena, PageReader},
     };
     use ts_scheduler::PeerPageView;
+
+    #[test]
+    fn query_inventory_owns_keys_and_preserves_distinct_landings() {
+        let mut request = offload::PrefixQuery::default();
+        request.objects = offload::PrefixKey::shared(vec![
+            ("prefix".into(), "hash".into(), "|g0|o0|r0|c0".into()),
+            ("prefix".into(), "hash".into(), "|g1|o0|r7|c0".into()),
+        ])
+        .into_iter()
+        .enumerate()
+        .map(|(i, key)| offload::PrefixObject {
+            key,
+            size: 16 * (i as u64 + 1),
+        })
+        .collect();
+        let owner = Arc::new(request);
+        let inventory = QueryInventory::new(
+            owner.clone(),
+            vec![
+                QueryTag {
+                    rank: 0,
+                    group_id: 0,
+                    slot: 31,
+                },
+                QueryTag {
+                    rank: 7,
+                    group_id: 1,
+                    slot: 1,
+                },
+            ],
+        );
+        drop(owner);
+        let observed: Vec<_> = inventory
+            .iter()
+            .map(|o| (o.key.to_string(), o.rank, o.group_id, o.slot, o.bytes))
+            .collect();
+        assert_eq!(
+            observed,
+            vec![
+                ("prefix_hash|g0|o0|r0|c0".into(), 0, 0, 31, 16),
+                ("prefix_hash|g1|o0|r7|c0".into(), 7, 1, 1, 32),
+            ]
+        );
+        let key = inventory.iter().next().unwrap().key.clone();
+        drop(inventory);
+        assert_eq!(key.as_str(), "prefix_hash|g0|o0|r0|c0");
+    }
 
     #[test]
     fn dependency_ranges_preserve_shared_shards_order_and_missing_members() {
