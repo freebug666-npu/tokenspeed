@@ -570,7 +570,15 @@ StoragePrefixPlanView storage_plan_view(const tokenspeed::StoragePrefixPlan& pla
     StoragePrefixPlanView out;
     out.max_tokens = plan.max_tokens;
     out.objects.reserve(plan.objects.size());
-    for (const auto& object : plan.objects) out.objects.push_back(StoragePrefixObjectView{StorageKeyView{object.key.group_id, rust::String(object.key.content_hash.ToString()), object.key.page_offset}, object.slot});
+    std::optional<tokenspeed::ContentHash> previous_hash;
+    std::string rendered_hash;
+    for (const auto& object : plan.objects) {
+        if (!previous_hash || *previous_hash != object.key.content_hash) {
+            previous_hash = object.key.content_hash;
+            rendered_hash = object.key.content_hash.ToString();
+        }
+        out.objects.push_back(StoragePrefixObjectView{StorageKeyView{object.key.group_id, rust::String(rendered_hash), object.key.page_offset}, object.slot});
+    }
     return out;
 }
 }

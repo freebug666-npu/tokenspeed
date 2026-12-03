@@ -282,6 +282,33 @@ impl ObjectOrdinals {
             Self::Sparse(values) => *values.entry(key).or_insert_with(make),
         }
     }
+    fn get(&self, key: (u32, u32)) -> Option<u32> {
+        match self {
+            Self::Dense { stride, values } => {
+                if key.1 as usize >= *stride {
+                    return None;
+                }
+                let index = (key.0 as usize)
+                    .checked_mul(*stride)?
+                    .checked_add(key.1 as usize)?;
+                values
+                    .get(index)
+                    .copied()
+                    .filter(|&value| value != u32::MAX)
+            }
+            Self::Sparse(values) => values.get(&key).copied(),
+        }
+    }
+    fn insert(&mut self, key: (u32, u32), value: u32) {
+        match self {
+            Self::Dense { stride, values } => {
+                values[key.0 as usize * *stride + key.1 as usize] = value
+            }
+            Self::Sparse(values) => {
+                values.insert(key, value);
+            }
+        }
+    }
 }
 
 enum DependencyIndices {
@@ -1318,16 +1345,26 @@ impl LookupContext {
         let source_setup_ms = started.elapsed().as_secs_f64() * 1000.;
         let mut hashes = HashMap::<String, u32>::new();
         let mut hash_names = Vec::<Arc<str>>::new();
+        let mut previous_hash = None;
         let hash_indices: Vec<_> = metadata
             .objects
             .iter()
             .map(|logical| {
-                if let Some(&index) = hashes.get(logical.key.content_hash.as_str()) {
-                    return index;
+                let hash = logical.key.content_hash.as_str();
+                if let Some((previous, index)) = previous_hash {
+                    if previous == hash {
+                        return index;
+                    }
                 }
-                let index = hash_names.len() as u32;
-                hash_names.push(logical.key.content_hash.as_str().into());
-                hashes.insert(logical.key.content_hash.clone(), index);
+                let index = if let Some(&index) = hashes.get(hash) {
+                    index
+                } else {
+                    let index = hash_names.len() as u32;
+                    hash_names.push(hash.into());
+                    hashes.insert(logical.key.content_hash.clone(), index);
+                    index
+                };
+                previous_hash = Some((hash, index));
                 index
             })
             .collect();
@@ -1347,13 +1384,22 @@ impl LookupContext {
         };
         let mut families = HashMap::new();
         let mut contents = HashMap::new();
+        let mut previous_content = None;
         let content_indices: Vec<_> = metadata
             .objects
             .iter()
             .zip(&hash_indices)
             .map(|(o, &hash)| {
+                let key = (hash, o.key.page_offset);
+                if let Some((previous, index)) = previous_content {
+                    if previous == key {
+                        return index;
+                    }
+                }
                 let next = contents.len() as u32;
-                *contents.entry((hash, o.key.page_offset)).or_insert(next)
+                let index = *contents.entry(key).or_insert(next);
+                previous_content = Some((key, index));
+                index
             })
             .collect();
         let hash_index_ms = hash_started.elapsed().as_secs_f64() * 1000.;
@@ -1549,12 +1595,14 @@ impl LookupContext {
         // The final transfer plan is materialized only for the selected hit.
         let resolver_index_started = Instant::now();
         metadata.checkpoints.clear();
-        let logical_indices: HashMap<_, _> = metadata
-            .objects
-            .iter()
-            .enumerate()
-            .map(|(i, o)| ((o.key.group_id, hash_indices[i], o.key.page_offset), i))
-            .collect();
+        if metadata.objects.len() > u32::MAX as usize {
+            return Err(Error("query inventory index exceeds u32 range".into()));
+        }
+        let mut logical_indices =
+            ObjectOrdinals::new(group_count, contents.len(), metadata.objects.len());
+        for (i, object) in metadata.objects.iter().enumerate() {
+            logical_indices.insert((object.key.group_id, content_indices[i]), i as u32);
+        }
         let prompt = prompt.clone();
         let resolver = scheduler.clone();
         let resolver_index_ms = resolver_index_started.elapsed().as_secs_f64() * 1000.;
@@ -1632,21 +1680,23 @@ impl LookupContext {
                     {
                         continue;
                     }
+                    let hash = hashes
+                        .get(dependency.key.content_hash.as_str())
+                        .ok_or_else(|| {
+                            Error("native match requires an unqueried dependency".into())
+                        })?;
+                    let content = contents
+                        .get(&(*hash, dependency.key.page_offset))
+                        .ok_or_else(|| {
+                            Error("native match requires an unqueried dependency".into())
+                        })?;
                     let logical = logical_indices
-                        .get(&(
-                            dependency.key.group_id,
-                            *hashes
-                                .get(dependency.key.content_hash.as_str())
-                                .ok_or_else(|| {
-                                    Error("native match requires an unqueried dependency".into())
-                                })?,
-                            dependency.key.page_offset,
-                        ))
+                        .get((dependency.key.group_id, *content))
                         .ok_or_else(|| {
                             Error("native match requires an unqueried dependency".into())
                         })?;
                     let choice = &choices[variant];
-                    if !choice.logical[*logical]
+                    if !choice.logical[logical as usize]
                         .indices
                         .all(&choice.indices, |i| available(i as usize))
                     {
@@ -2399,6 +2449,14 @@ mod tests {
                 }
             }
             assert_eq!(created, reference.len());
+            for (&key, &value) in &reference {
+                assert_eq!(ordinals.get(key), Some(value));
+            }
+            assert_eq!(ordinals.get((3, 0)), None);
+            assert_eq!(ordinals.get((0, contents as u32)), None);
+            assert_eq!(ordinals.get((u32::MAX, u32::MAX)), None);
+            ordinals.insert((1, 0), 1234);
+            assert_eq!(ordinals.get((1, 0)), Some(1234));
         }
         // An overflowing or empty Cartesian space must not allocate a dense
         // table or turn unrelated pairs into the same identity.
