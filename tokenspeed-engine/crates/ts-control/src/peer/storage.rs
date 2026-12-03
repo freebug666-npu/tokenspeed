@@ -1480,10 +1480,13 @@ impl LookupContext {
                     .sum()
             })
             .collect();
-        let mut object_indices =
-            ObjectOrdinals::new(families.len(), contents.len(), physical_counts.iter().sum());
         let total_physical: usize = physical_counts.iter().sum();
-        request.objects.reserve(total_physical);
+        if total_physical > u32::MAX as usize {
+            return Err(Error("query inventory index exceeds u32 range".into()));
+        }
+        let mut object_indices =
+            ObjectOrdinals::new(families.len(), contents.len(), total_physical);
+        let mut object_sizes = Vec::with_capacity(total_physical);
         let mut key_components = Vec::with_capacity(total_physical);
         let mut indexed_slots = Vec::with_capacity(total_physical);
         let mut query_tags = Vec::with_capacity(total_physical);
@@ -1538,11 +1541,8 @@ impl LookupContext {
                                 hash,
                                 template.suffixes[suffix].2,
                             ));
-                            let index = request.objects.len() as u32;
-                            request.objects.push(offload::PrefixObject {
-                                key: "".into(),
-                                size: template.object.bytes,
-                            });
+                            let index = object_sizes.len() as u32;
+                            object_sizes.push(template.object.bytes);
                             query_tags.push(QueryTag {
                                 slot: logical.slot,
                                 rank: template.object.rank,
@@ -1551,7 +1551,7 @@ impl LookupContext {
                             indexed_slots.push((logical.key.group_id, logical.slot));
                             index
                         });
-                        if request.objects[index as usize].size != template.object.bytes {
+                        if object_sizes[index as usize] != template.object.bytes {
                             return Err(Error("conflicting persistent object sizes".into()));
                         }
                         bytes = bytes
@@ -1616,14 +1616,16 @@ impl LookupContext {
             });
         }
         let key_table_started = Instant::now();
-        for (object, key) in request.objects.iter_mut().zip(offload::PrefixKey::indexed(
-            prefix_names,
-            hash_names,
-            suffix_names,
-            key_components,
-        )?) {
-            object.key = key;
-        }
+        request.objects = object_sizes
+            .into_iter()
+            .zip(offload::PrefixKey::indexed(
+                prefix_names,
+                hash_names,
+                suffix_names,
+                key_components,
+            )?)
+            .map(|(size, key)| offload::PrefixObject { key, size })
+            .collect();
         let key_table_ms = key_table_started.elapsed().as_secs_f64() * 1000.;
         // The final transfer plan is materialized only for the selected hit.
         let resolver_index_started = Instant::now();
