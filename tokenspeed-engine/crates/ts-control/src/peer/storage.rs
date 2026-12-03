@@ -258,6 +258,62 @@ impl ObjectOrdinals {
     }
 }
 
+fn order_checkpoint_dependencies(indices: &mut Vec<u32>, state_objects: &[bool]) {
+    // The native inventory orders history before State for legacy lookups.
+    // Full history is already a separate chain in the combined RPC. Its
+    // checkpoint probe must start with sparse State, rather than a rolling
+    // window that can be present without any resumable State at that boundary.
+    let mut state_end = 0;
+    for i in 0..indices.len() {
+        if state_objects[indices[i] as usize] {
+            indices.swap(state_end, i);
+            state_end += 1;
+        }
+    }
+    indices[..state_end].sort_unstable();
+    indices[state_end..].sort_unstable();
+    indices.dedup();
+}
+
+enum DependencyIndices {
+    Contiguous(std::ops::Range<u32>),
+    Shared(std::ops::Range<usize>),
+}
+impl DependencyIndices {
+    fn new(indices: &[u32], shared: &mut Vec<u32>) -> Self {
+        let first = indices.first().copied().unwrap_or(0);
+        if let Some(end) = u32::try_from(indices.len())
+            .ok()
+            .and_then(|n| first.checked_add(n))
+            .filter(|&end| indices.iter().copied().eq(first..end))
+        {
+            Self::Contiguous(first..end)
+        } else {
+            let first = shared.len();
+            shared.extend_from_slice(indices);
+            Self::Shared(first..shared.len())
+        }
+    }
+    fn len(&self) -> usize {
+        match self {
+            Self::Contiguous(range) => (range.end - range.start) as usize,
+            Self::Shared(range) => range.len(),
+        }
+    }
+    fn append_to(&self, shared: &[u32], output: &mut Vec<u32>) {
+        match self {
+            Self::Contiguous(range) => output.extend(range.clone()),
+            Self::Shared(range) => output.extend_from_slice(&shared[range.clone()]),
+        }
+    }
+    fn all(&self, shared: &[u32], available: impl FnMut(u32) -> bool) -> bool {
+        match self {
+            Self::Contiguous(range) => range.clone().all(available),
+            Self::Shared(range) => shared[range.clone()].iter().copied().all(available),
+        }
+    }
+}
+
 /// One linear object inventory and the native matcher's interpretation of hits.
 pub struct LookupPlan {
     request: Option<offload::PrefixQuery>,
@@ -1183,15 +1239,41 @@ impl LookupContext {
             }
         }
         struct Dependencies {
-            indices: Vec<u32>,
+            indices: DependencyIndices,
             bytes: u64,
         }
-        let boundaries: HashMap<_, _> = prompt
-            .prefix_hashes
+        struct SourceDependencies {
+            indices: Vec<u32>,
+            logical: Vec<Dependencies>,
+        }
+        // Full, State and window objects at the same boundary share one hash
+        // ordinal. Rank/source expansion below never hashes that string again.
+        let hash_started = Instant::now();
+        let mut hashes = HashMap::<String, u32>::new();
+        let mut hash_names = Vec::<Arc<str>>::new();
+        let hash_indices: Vec<_> = metadata
+            .objects
             .iter()
-            .enumerate()
-            .map(|(i, h)| (h.as_str(), (i as i32 + 1) * grain))
+            .map(|logical| {
+                if let Some(&index) = hashes.get(logical.key.content_hash.as_str()) {
+                    return index;
+                }
+                let index = hash_names.len() as u32;
+                hash_names.push(logical.key.content_hash.as_str().into());
+                hashes.insert(logical.key.content_hash.clone(), index);
+                index
+            })
             .collect();
+        let unique_hashes = hash_names.len();
+        let mut boundaries = vec![0; unique_hashes];
+        for (i, hash) in prompt.prefix_hashes.iter().enumerate() {
+            if let Some(&index) = hashes.get(hash.as_str()) {
+                boundaries[index as usize] = (i as i32 + 1) * grain;
+            }
+        }
+        if boundaries.contains(&0) {
+            return Err(Error("query object hash outside prompt prefix".into()));
+        }
         let mut request = offload::PrefixQuery {
             max_batch_objects: limits.max_query_keys,
             ..Default::default()
@@ -1201,13 +1283,13 @@ impl LookupContext {
         let content_indices: Vec<_> = metadata
             .objects
             .iter()
-            .map(|o| {
+            .zip(&hash_indices)
+            .map(|(o, &hash)| {
                 let next = contents.len() as u32;
-                *contents
-                    .entry((o.key.content_hash.as_str(), o.key.page_offset))
-                    .or_insert(next)
+                *contents.entry((hash, o.key.page_offset)).or_insert(next)
             })
             .collect();
+        let hash_index_ms = hash_started.elapsed().as_secs_f64() * 1000.;
         let source_family_ids: Vec<HashMap<_, Vec<u32>>> = sources
             .iter()
             .map(|source| {
@@ -1243,18 +1325,12 @@ impl LookupContext {
             .collect();
         let mut object_indices =
             ObjectOrdinals::new(families.len(), contents.len(), physical_counts.iter().sum());
-        let mut key_components = Vec::new();
-        let mut indexed_slots = Vec::new();
-        let mut descriptions = Vec::new();
-        let mut hashes = HashMap::<String, u32>::new();
-        let mut hash_names = Vec::<Arc<str>>::new();
-        for logical in &metadata.objects {
-            if !hashes.contains_key(logical.key.content_hash.as_str()) {
-                let id = hash_names.len() as u32;
-                hash_names.push(logical.key.content_hash.as_str().into());
-                hashes.insert(logical.key.content_hash.clone(), id);
-            }
-        }
+        let total_physical: usize = physical_counts.iter().sum();
+        request.objects.reserve(total_physical);
+        let mut key_components = Vec::with_capacity(total_physical);
+        let mut indexed_slots = Vec::with_capacity(total_physical);
+        let mut state_objects = Vec::with_capacity(total_physical);
+        let mut descriptions = Vec::with_capacity(total_physical);
         let mut prefix_names = Vec::<Arc<str>>::new();
         let mut prefix_ids = HashMap::new();
         let source_prefixes: Vec<_> = sources
@@ -1267,12 +1343,16 @@ impl LookupContext {
                 })
             })
             .collect();
-        let mut choices = Vec::<Vec<Dependencies>>::new();
+        let mut choices = Vec::<SourceDependencies>::with_capacity(sources.len());
+        let mut object_expansion_ms = 0.;
+        let mut checkpoint_dependencies_ms = 0.;
         for (source_index, source) in sources.iter().enumerate() {
-            let physical_count = physical_counts[source_index];
-            request.objects.reserve(physical_count);
-            indexed_slots.reserve(physical_count);
-            descriptions.reserve(physical_count);
+            let objects_started = Instant::now();
+            // Consecutive rank indices need only a range. Shared/reordered
+            // identities retain their exact references in one source buffer.
+            let mut physical_indices = Vec::new();
+            let mut rank_indices =
+                Vec::with_capacity(source.physical.values().map(Vec::len).max().unwrap_or(0));
             let mut dependencies = Vec::with_capacity(metadata.objects.len());
             let mut full = BTreeMap::<i32, Vec<u32>>::new();
             let family_ids = &source_family_ids[source_index];
@@ -1282,18 +1362,17 @@ impl LookupContext {
                 let is_full = full_history_groups.contains(&group);
                 let supplied =
                     logical.slot >= 0 && reused.contains(&(group, logical.slot)) && !is_state;
-                let mut indices = Vec::new();
+                rank_indices.clear();
                 let mut bytes = 0u64;
                 if !supplied {
                     let physical = &source.physical[&group];
                     let templates = &source.groups[&group];
                     let family_ids = &family_ids[&group];
-                    let hash = hashes[logical.key.content_hash.as_str()];
+                    let hash = hash_indices[logical_index];
                     let suffix = templates[0]
                         .suffixes
                         .binary_search_by_key(&logical.key.page_offset, |(offset, _, _)| *offset)
                         .map_err(|_| Error("missing query object ordinal".into()))?;
-                    indices.reserve_exact(physical.len());
                     for &t in physical {
                         let template = &templates[t];
                         let identity = (family_ids[t], content_indices[logical_index]);
@@ -1318,6 +1397,7 @@ impl LookupContext {
                                 fragments: template.object.fragments.clone(),
                             });
                             indexed_slots.push((logical.key.group_id, logical.slot));
+                            state_objects.push(is_state);
                             index
                         });
                         if request.objects[index as usize].size != template.object.bytes {
@@ -1326,27 +1406,38 @@ impl LookupContext {
                         bytes = bytes
                             .checked_add(template.object.bytes)
                             .ok_or_else(|| Error("prefix cost overflow".into()))?;
-                        indices.push(index);
+                        rank_indices.push(index);
                     }
                 }
+                let indices = DependencyIndices::new(&rank_indices, &mut physical_indices);
                 if is_full && !supplied {
-                    full.entry(boundaries[logical.key.content_hash.as_str()])
-                        .or_default()
-                        .extend(indices.iter().copied());
+                    indices.append_to(
+                        &physical_indices,
+                        full.entry(boundaries[hash_indices[logical_index] as usize])
+                            .or_default(),
+                    );
                 }
                 dependencies.push(Dependencies { indices, bytes });
             }
-            let mut checkpoints = Vec::new();
+            object_expansion_ms += objects_started.elapsed().as_secs_f64() * 1000.;
+            let checkpoints_started = Instant::now();
+            let mut checkpoints = Vec::with_capacity(metadata.checkpoints.len());
             for point in &metadata.checkpoints {
                 if point.max_tokens > boundary {
                     continue;
                 }
-                let mut indices = Vec::new();
+                let references = point
+                    .object_indices
+                    .iter()
+                    .map(|&i| dependencies[i].indices.len())
+                    .sum();
+                let mut indices = Vec::with_capacity(references);
                 for &index in &point.object_indices {
-                    indices.extend(dependencies[index].indices.iter().copied());
+                    dependencies[index]
+                        .indices
+                        .append_to(&physical_indices, &mut indices);
                 }
-                indices.sort_unstable();
-                indices.dedup();
+                order_checkpoint_dependencies(&mut indices, &state_objects);
                 checkpoints.push(offload::PrefixEntry {
                     position: point.max_tokens,
                     objects: indices,
@@ -1366,7 +1457,11 @@ impl LookupContext {
                     .collect(),
                 checkpoints,
             });
-            choices.push(dependencies);
+            checkpoint_dependencies_ms += checkpoints_started.elapsed().as_secs_f64() * 1000.;
+            choices.push(SourceDependencies {
+                indices: physical_indices,
+                logical: dependencies,
+            });
         }
         for ((object, description), key) in
             request
@@ -1389,16 +1484,7 @@ impl LookupContext {
             .objects
             .iter()
             .enumerate()
-            .map(|(i, o)| {
-                (
-                    (
-                        o.key.group_id,
-                        hashes[o.key.content_hash.as_str()],
-                        o.key.page_offset,
-                    ),
-                    i,
-                )
-            })
+            .map(|(i, o)| ((o.key.group_id, hash_indices[i], o.key.page_offset), i))
             .collect();
         let prompt = prompt.clone();
         let resolver = scheduler.clone();
@@ -1406,8 +1492,12 @@ impl LookupContext {
             stage = "physical_inventory",
             wall_ms = started.elapsed().as_secs_f64() * 1000.,
             logical_objects = metadata.objects.len(),
+            unique_hashes,
             physical_objects = request.objects.len(),
             layouts = request.layouts.len(),
+            hash_index_ms,
+            object_expansion_ms,
+            checkpoint_dependencies_ms,
             checkpoint_candidates = request
                 .layouts
                 .iter()
@@ -1422,10 +1512,11 @@ impl LookupContext {
                 let mut hits = Vec::new();
                 let mut costs = Vec::new();
                 for (i, logical) in metadata.objects.iter().enumerate() {
-                    let dep = &choices[variant][i];
+                    let choice = &choices[variant];
+                    let dep = &choice.logical[i];
                     let supplied =
                         logical.slot >= 0 && reused.contains(&(logical.key.group_id, logical.slot));
-                    if supplied || dep.indices.iter().all(|&i| available(i as usize)) {
+                    if supplied || dep.indices.all(&choice.indices, |i| available(i as usize)) {
                         hits.push(logical.key.clone());
                         costs.push(if supplied { 0 } else { dep.bytes });
                     }
@@ -1481,10 +1572,10 @@ impl LookupContext {
                         .ok_or_else(|| {
                             Error("native match requires an unqueried dependency".into())
                         })?;
-                    if choices[variant][*logical]
+                    let choice = &choices[variant];
+                    if !choice.logical[*logical]
                         .indices
-                        .iter()
-                        .any(|&i| !available(i as usize))
+                        .all(&choice.indices, |i| available(i as usize))
                     {
                         return Err(Error(
                             "native match requires an unavailable dependency".into(),
@@ -2159,6 +2250,57 @@ mod tests {
     use ts_scheduler::PeerPageView;
 
     #[test]
+    fn dependency_ranges_preserve_shared_shards_order_and_missing_members() {
+        let mut shared = Vec::new();
+        for indices in [
+            vec![],
+            vec![5],
+            vec![3, 4, 5, 6],
+            vec![7, 2, 9],
+            vec![2, 3, 3],
+            vec![u32::MAX],
+        ] {
+            let range = DependencyIndices::new(&indices, &mut shared);
+            let mut restored = Vec::new();
+            range.append_to(&shared, &mut restored);
+            assert_eq!(restored, indices);
+            assert_eq!(range.len(), indices.len());
+            assert!(range.all(&shared, |_| true));
+            for &missing in &indices {
+                assert!(!range.all(&shared, |index| index != missing));
+            }
+        }
+    }
+
+    #[test]
+    fn checkpoint_probe_keeps_all_dependencies_and_prefers_sparse_state() {
+        let state_objects = [false, false, true, false, true, false, true];
+        for original in [
+            vec![],
+            vec![1, 0, 3, 1],
+            vec![6, 2, 4, 2],
+            vec![0, 1, 2, 3, 4, 5, 6, 1, 4],
+            vec![6, 5, 4, 3, 2, 1, 0, 5, 2],
+        ] {
+            let expected: HashSet<_> = original.iter().copied().collect();
+            let mut indices = original;
+            order_checkpoint_dependencies(&mut indices, &state_objects);
+            assert_eq!(indices.iter().copied().collect::<HashSet<_>>(), expected);
+            assert_eq!(indices.len(), expected.len());
+            let first_window = indices
+                .iter()
+                .position(|&i| !state_objects[i as usize])
+                .unwrap_or(indices.len());
+            assert!(indices[..first_window]
+                .iter()
+                .all(|&i| state_objects[i as usize]));
+            assert!(indices[first_window..]
+                .iter()
+                .all(|&i| !state_objects[i as usize]));
+        }
+    }
+
+    #[test]
     fn object_ordinals_preserve_exact_identity_and_first_insertion() {
         for (families, contents, expected) in [(3, 17, 51), (1000, 2000, 100)] {
             let mut ordinals = ObjectOrdinals::new(families, contents, expected);
@@ -2379,16 +2521,14 @@ mod tests {
         let jobs = prepare_jobs(objects.clone(), automatic).unwrap();
         assert_eq!(jobs.len(), 2);
         assert_eq!(jobs[0].2, vec![203 * 1024 * 1024]);
-        assert!(
-            prepare_jobs(
-                objects.clone(),
-                Limits {
-                    max_source_batch_bytes: 128 * 1024 * 1024,
-                    ..automatic
-                }
-            )
-            .is_err()
-        );
+        assert!(prepare_jobs(
+            objects.clone(),
+            Limits {
+                max_source_batch_bytes: 128 * 1024 * 1024,
+                ..automatic
+            }
+        )
+        .is_err());
         assert_eq!(
             prepare_jobs(
                 objects.clone(),
@@ -2401,16 +2541,14 @@ mod tests {
             .len(),
             1
         );
-        assert!(
-            prepare_jobs(
-                objects,
-                Limits {
-                    max_source_batches: 1,
-                    ..automatic
-                }
-            )
-            .is_err()
-        );
+        assert!(prepare_jobs(
+            objects,
+            Limits {
+                max_source_batches: 1,
+                ..automatic
+            }
+        )
+        .is_err());
     }
 
     #[test]
@@ -2426,13 +2564,12 @@ mod tests {
         assert_eq!(hit.plan.objects.len(), 2);
         assert!(hit.plan.objects.iter().all(|object| object.group_id == 0));
         let hit = query(&backend, &[plan(2)], LIMITS).unwrap().unwrap();
-        assert!(
-            hit.restrict_to(&[ts_scheduler::PeerPageSlotView {
+        assert!(hit
+            .restrict_to(&[ts_scheduler::PeerPageSlotView {
                 group_id: 9,
                 slot: 0
             }])
-            .is_err()
-        );
+            .is_err());
     }
 
     #[test]
@@ -2783,44 +2920,38 @@ mod tests {
     #[test]
     fn bounded_queries_and_prepares_reject_before_staging() {
         let backend = store();
-        assert!(
-            query(
-                &backend,
-                &[plan(1)],
-                Limits {
-                    max_query_keys: 1,
-                    ..LIMITS
-                }
-            )
-            .is_err()
-        );
+        assert!(query(
+            &backend,
+            &[plan(1)],
+            Limits {
+                max_query_keys: 1,
+                ..LIMITS
+            }
+        )
+        .is_err());
         assert!(query(&backend, &[plan(1), plan(1)], LIMITS).is_err());
-        assert!(
-            query(
-                &backend,
-                &[plan(1)],
-                Limits {
-                    max_prepare_bytes: 31,
-                    ..LIMITS
-                }
-            )
-            .unwrap()
-            .is_none()
-        );
+        assert!(query(
+            &backend,
+            &[plan(1)],
+            Limits {
+                max_prepare_bytes: 31,
+                ..LIMITS
+            }
+        )
+        .unwrap()
+        .is_none());
         let hit = query(&backend, &[plan(1)], LIMITS).unwrap().unwrap();
         let budget = SourceBudget::new(64).unwrap();
-        assert!(
-            prepare(
-                &backend,
-                hit,
-                Limits {
-                    max_source_batches: 1,
-                    ..LIMITS
-                },
-                &budget
-            )
-            .is_err()
-        );
+        assert!(prepare(
+            &backend,
+            hit,
+            Limits {
+                max_source_batches: 1,
+                ..LIMITS
+            },
+            &budget
+        )
+        .is_err());
         assert_eq!(backend.state.lock().unwrap().calls, 0);
         assert_eq!(budget.usage(), (0, 0));
     }
@@ -2841,11 +2972,9 @@ mod tests {
             .values
             .insert("private-state".into(), ("owner-b".into(), vec![22; 16]));
         // Full in Decode's layout plus State in Prefill's layout is not a checkpoint.
-        assert!(
-            query(&backend, &[private, shared], LIMITS)
-                .unwrap()
-                .is_none()
-        );
+        assert!(query(&backend, &[private, shared], LIMITS)
+            .unwrap()
+            .is_none());
     }
     #[test]
     fn sliced_network_bytes_do_not_reduce_source_staging_budget() {

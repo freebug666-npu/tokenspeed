@@ -49,6 +49,12 @@ Full history at every candidate. Locally resident objects and confirmed Peer
 pages are omitted; late composition of Peer pages updates dependency references
 without changing immutable object indices. Cache group geometry and logical
 prefix granularity determine every boundary. Source layouts remain independent.
+Full, State and window objects at a shared boundary reuse one content-hash
+ordinal. Source/rank expansion uses integer identities; consecutive rank
+dependencies are ranges, while shared or reordered identities retain their
+exact indices in one source buffer. This changes neither stored keys nor
+checkpoint granularity. Checkpoint probes put State before window history;
+all required groups and ranks must still be present before a hit is usable.
 The ABI-4 companion explicitly advertises combined-query capability version 1;
 missing capability is an error rather than silent ordinary-query fallback.
 Ordinary metadata RPCs keep their 8192-key limit. The combined request is bounded

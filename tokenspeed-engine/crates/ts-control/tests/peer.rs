@@ -177,6 +177,121 @@ result = ts.Scheduler(cfg)
 }
 
 #[test]
+fn state_shards_reuse_page_hashes_across_granularities() {
+    use std::collections::HashSet;
+    use ts_control::peer::storage::{Limits, LookupContext};
+    use ts_l3::layout::{GroupLayout, HostLayout};
+
+    interpreter();
+    for grain in [64, 128, 256] {
+        for width in [1, 8] {
+            let scheduler = Python::attach(|py| {
+                let code = format!(
+                    r#"
+import tokenspeed_scheduler as ts
+cfg = ts.SchedulerConfig()
+cfg.prefix_granularity = {grain}
+cfg.max_scheduled_tokens = {scheduled}
+cfg.max_batch_size = 8
+cfg.max_resident_requests = 8
+cfg.num_device_pages = 64
+cfg.num_snapshot_pages = 1
+cfg.disable_l2_cache = True
+cfg.state_checkpoint_in_forward = True
+cfg.cache_groups = [ts.CacheGroupConfig("full", {grain}, 64, ts.AttnKind.Full),
+                    ts.CacheGroupConfig("state", 0, 64, ts.AttnKind.State, checkpoint_granularity={grain})]
+result = ts.Scheduler(cfg)
+"#,
+                    scheduled = 32 * grain,
+                );
+                let globals = PyDict::new(py);
+                py.run(&CString::new(code).unwrap(), Some(&globals), None)
+                    .unwrap();
+                Scheduler::from_python(&globals.get_item("result").unwrap().unwrap()).unwrap()
+            });
+            let prompt = ts_control::peer::wire::Prompt {
+                tokens: (0..17 * grain + 13).collect(),
+                prefix_hashes: (1..=17).map(|i| format!("{i:064x}")).collect(),
+                max_tokens: 17 * grain + 13,
+            };
+            let context = LookupContext {
+                scheduler: Arc::new(Mutex::new(scheduler)),
+                layouts: (0..width)
+                    .map(|rank| HostLayout {
+                        groups: vec![
+                            GroupLayout {
+                                packing: 1,
+                                block_bytes: 16,
+                                shard_count: width,
+                            },
+                            GroupLayout {
+                                packing: 1,
+                                block_bytes: 32,
+                                shard_count: 1,
+                            },
+                        ],
+                        lcm_block_bytes: 48,
+                        num_lcm_blocks: 64,
+                        owner_rank: rank,
+                        tp_rank: rank,
+                    })
+                    .collect(),
+                registered: None,
+                catalog: None,
+                grain,
+                max_restore: prompt.max_tokens,
+                limits: Limits {
+                    max_query_keys: 8192,
+                    max_candidates: 1,
+                    max_prepare_bytes: u64::MAX,
+                    max_source_batch_bytes: 1024,
+                    max_source_batches: usize::MAX,
+                },
+            };
+            let plan = context.inventory(&prompt, "v1", "shared", &[]).unwrap();
+            assert_eq!(plan.max_tokens, 17 * grain);
+            let expected: HashSet<_> = prompt
+                .prefix_hashes
+                .iter()
+                .flat_map(|hash| {
+                    std::iter::once(format!("shared_{hash}|g0|o0|r0|c0")).chain(
+                        (0..width).map(move |rank| format!("shared_{hash}|g1|o0|r{rank}|c0")),
+                    )
+                })
+                .collect();
+            let actual: HashSet<_> = plan
+                .objects
+                .iter()
+                .map(|object| object.key.to_string())
+                .collect();
+            assert_eq!(actual, expected);
+            assert_eq!(plan.objects.len(), 17 * (width + 1));
+            for hash in &prompt.prefix_hashes {
+                let shards: Vec<_> = plan
+                    .objects
+                    .iter()
+                    .filter(|object| {
+                        object.group_id == 1 && object.key.components().unwrap().1 == hash
+                    })
+                    .collect();
+                assert_eq!(shards.len(), width);
+                assert!(shards.iter().all(|object| object.bytes == 32));
+            }
+            let reused = [ts_scheduler::PeerPageSlotView {
+                group_id: 0,
+                slot: 0,
+            }];
+            let plan = context.inventory(&prompt, "v1", "shared", &reused).unwrap();
+            assert_eq!(plan.objects.len(), expected.len() - 1);
+            assert!(plan
+                .objects
+                .iter()
+                .all(|object| object.group_id != 0 || object.slot != 0));
+        }
+    }
+}
+
+#[test]
 fn sparse_state_checkpoints_use_native_group_kinds() {
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicUsize, Ordering};
