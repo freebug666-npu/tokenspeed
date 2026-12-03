@@ -74,7 +74,7 @@ impl PrefixKey {
         hashes: Vec<Arc<str>>,
         suffixes: Vec<Arc<str>>,
         objects: Vec<(u32, u32, u32)>,
-    ) -> Result<Vec<Self>, super::Error> {
+    ) -> Result<impl ExactSizeIterator<Item = Self> + DoubleEndedIterator, super::Error> {
         let dictionaries = [prefixes, hashes, suffixes];
         if objects.iter().any(|&(p, h, s)| {
             [p, h, s]
@@ -96,14 +96,12 @@ impl PrefixKey {
                 })
                 .collect(),
         });
-        Ok((0..table.objects.len())
-            .map(|index| {
-                Self(Identity::Shared {
-                    table: table.clone(),
-                    index,
-                })
+        Ok((0..table.objects.len()).map(move |index| {
+            Self(Identity::Shared {
+                table: table.clone(),
+                index,
             })
-            .collect())
+        }))
     }
     /// Intern a batch of component names without changing stored identities.
     pub fn shared(components: Vec<(Arc<str>, Arc<str>, Arc<str>)>) -> Vec<Self> {
@@ -124,7 +122,9 @@ impl PrefixKey {
             })
             .collect();
         let [prefixes, hashes, suffixes] = dictionaries;
-        Self::indexed(prefixes, hashes, suffixes, objects).expect("interned key component indices")
+        Self::indexed(prefixes, hashes, suffixes, objects)
+            .expect("interned key component indices")
+            .collect()
     }
     /// Construct one component key without changing its stored name.
     pub fn parts(prefix: Arc<str>, hash: Arc<str>, suffix: Arc<str>) -> Self {

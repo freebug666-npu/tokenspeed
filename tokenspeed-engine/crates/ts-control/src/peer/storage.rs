@@ -64,6 +64,32 @@ pub struct Object {
     pub fragments: Arc<[super::prepared::StoredFragment]>,
 }
 
+/// Identity and size needed to query an object, without a transfer description.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryObject {
+    /// Persistent namespace, content and shard identity.
+    pub key: offload::PrefixKey,
+    /// Representative reader of this physical object.
+    pub rank: usize,
+    /// Cache group index in the reader layout.
+    pub group_id: u32,
+    /// Logical landing block index, or the State slot.
+    pub slot: i32,
+    /// Expected packed source size.
+    pub bytes: u64,
+}
+impl From<&Object> for QueryObject {
+    fn from(object: &Object) -> Self {
+        Self {
+            key: object.key.clone(),
+            rank: object.rank,
+            group_id: object.group_id,
+            slot: object.slot,
+            bytes: object.bytes,
+        }
+    }
+}
+
 /// Immutable complete dependencies. Construction never reserves L1 or L2.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrefixPlan {
@@ -258,23 +284,6 @@ impl ObjectOrdinals {
     }
 }
 
-fn order_checkpoint_dependencies(indices: &mut Vec<u32>, state_objects: &[bool]) {
-    // The native inventory orders history before State for legacy lookups.
-    // Full history is already a separate chain in the combined RPC. Its
-    // checkpoint probe must start with sparse State, rather than a rolling
-    // window that can be present without any resumable State at that boundary.
-    let mut state_end = 0;
-    for i in 0..indices.len() {
-        if state_objects[indices[i] as usize] {
-            indices.swap(state_end, i);
-            state_end += 1;
-        }
-    }
-    indices[..state_end].sort_unstable();
-    indices[state_end..].sort_unstable();
-    indices.dedup();
-}
-
 enum DependencyIndices {
     Contiguous(std::ops::Range<u32>),
     Shared(std::ops::Range<usize>),
@@ -314,6 +323,39 @@ impl DependencyIndices {
     }
 }
 
+fn checkpoint_indices<'a>(
+    dependencies: impl Iterator<Item = &'a DependencyIndices>,
+    shared: &[u32],
+    capacity: usize,
+) -> Vec<u32> {
+    let mut indices = Vec::with_capacity(capacity);
+    let mut ranges = Vec::with_capacity(dependencies.size_hint().0);
+    let mut has_shared = false;
+    for dependency in dependencies {
+        match dependency {
+            DependencyIndices::Contiguous(range) if !range.is_empty() => ranges.push(range.clone()),
+            DependencyIndices::Contiguous(_) => {}
+            DependencyIndices::Shared(range) => {
+                has_shared = true;
+                indices.extend_from_slice(&shared[range.clone()]);
+            }
+        }
+    }
+    // Rank sets usually form ranges. Sort the ranges and merge their union,
+    // instead of sorting every rank reference at every checkpoint.
+    ranges.sort_unstable_by_key(|range| range.start);
+    let mut previous_end = 0;
+    for range in ranges {
+        indices.extend(range.start.max(previous_end)..range.end);
+        previous_end = previous_end.max(range.end);
+    }
+    if has_shared {
+        indices.sort_unstable();
+        indices.dedup();
+    }
+    indices
+}
+
 /// One linear object inventory and the native matcher's interpretation of hits.
 pub struct LookupPlan {
     request: Option<offload::PrefixQuery>,
@@ -325,7 +367,7 @@ pub struct LookupPlan {
     /// Absolute logical bound of this inventory, including its resource budget.
     pub max_tokens: i32,
     /// Physical objects in logical prefix order, possibly shared across ranks.
-    pub objects: Vec<Object>,
+    pub objects: Vec<QueryObject>,
     /// Checkpoint bounds for the legacy per-key query path.
     pub fallback_tokens: HashMap<String, Checkpoint>,
     /// Prefix-closed Full groups; sliding-window holes do not bound State search.
@@ -333,7 +375,7 @@ pub struct LookupPlan {
     /// Resolve available physical keys and already supplied hot pages into one prefix.
     pub resolve: Arc<
         dyn Fn(
-                &[Object],
+                &[QueryObject],
                 &dyn Fn(&str) -> bool,
                 &[ts_scheduler::PeerPageSlotView],
             ) -> Result<Option<PrefixPlan>, Error>
@@ -373,7 +415,7 @@ impl From<Vec<PrefixPlan>> for LookupPlan {
             max_tokens: candidates.iter().map(|p| p.num_tokens).max().unwrap_or(0),
             objects: candidates
                 .iter()
-                .flat_map(|p| p.objects.iter().cloned())
+                .flat_map(|p| p.objects.iter().map(QueryObject::from))
                 .collect(),
             fallback_tokens,
             full_history_groups: HashSet::new(),
@@ -618,7 +660,7 @@ fn query_one_inventory<B: Backend>(
         return Err(Error("invalid query batch size".into()));
     }
     let reused_pages: HashSet<_> = reused.iter().map(|p| (p.group_id, p.slot)).collect();
-    let is_reused = |o: &Object| o.slot >= 0 && reused_pages.contains(&(o.group_id, o.slot));
+    let is_reused = |group, slot| slot >= 0 && reused_pages.contains(&(group, slot));
     struct ObjectIndex {
         bytes: u64,
         position: usize,
@@ -627,7 +669,7 @@ fn query_one_inventory<B: Backend>(
     let mut inventory: HashMap<String, ObjectIndex> = HashMap::new();
     let mut checkpoint_families: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
     for object in &plan.objects {
-        if is_reused(object) {
+        if is_reused(object.group_id, object.slot) {
             continue;
         }
         if let Some(index) = inventory.get(object.key.as_str()) {
@@ -692,7 +734,7 @@ fn query_one_inventory<B: Backend>(
         if candidate
             .objects
             .iter()
-            .all(|o| is_reused(o) || locations.contains_key(o.key.as_str()))
+            .all(|o| is_reused(o.group_id, o.slot) || locations.contains_key(o.key.as_str()))
         {
             break;
         }
@@ -705,18 +747,16 @@ fn query_one_inventory<B: Backend>(
         let needed: HashSet<_> = candidate
             .objects
             .iter()
-            .filter(|o| !is_reused(o))
+            .filter(|o| !is_reused(o.group_id, o.slot))
             .map(|o| o.key.as_str())
             .collect();
         // Check the first missing history page before a large suffix. A cold
         // layout can then be ruled out without querying its later KV or State.
         // Once that page is confirmed, the rest stays a large batched query.
         let mut first_history_slots = HashMap::<u32, i32>::new();
-        for object in candidate
-            .objects
-            .iter()
-            .filter(|o| plan.full_history_groups.contains(&o.group_id) && !is_reused(o))
-        {
+        for object in candidate.objects.iter().filter(|o| {
+            plan.full_history_groups.contains(&o.group_id) && !is_reused(o.group_id, o.slot)
+        }) {
             first_history_slots
                 .entry(object.group_id)
                 .and_modify(|slot| *slot = (*slot).min(object.slot))
@@ -726,7 +766,7 @@ fn query_one_inventory<B: Backend>(
             .objects
             .iter()
             .filter(|o| first_history_slots.get(&o.group_id) == Some(&o.slot))
-            .filter(|o| !is_reused(o) && !checked.contains(o.key.as_str()))
+            .filter(|o| !is_reused(o.group_id, o.slot) && !checked.contains(o.key.as_str()))
             .map(|o| o.key.as_str())
             .collect();
         let mut positions: Vec<_> = needed
@@ -752,7 +792,7 @@ fn query_one_inventory<B: Backend>(
             .objects
             .iter()
             .filter(|o| plan.full_history_groups.contains(&o.group_id))
-            .all(|o| is_reused(o) || locations.contains_key(o.key.as_str()));
+            .all(|o| is_reused(o.group_id, o.slot) || locations.contains_key(o.key.as_str()));
         let checkpoint_pending = candidate.objects.iter().any(|o| {
             plan.fallback_tokens.contains_key(o.key.as_str())
                 && !locations.contains_key(o.key.as_str())
@@ -835,7 +875,7 @@ fn query_one_inventory<B: Backend>(
     let Some(mut selected) = selected else {
         return Ok(None);
     };
-    selected.objects.retain(|o| !is_reused(o));
+    selected.objects.retain(|o| !is_reused(o.group_id, o.slot));
     let mut unique = BTreeMap::new();
     for object in &selected.objects {
         let Some(replica) = locations.get(object.key.as_str()) else {
@@ -966,12 +1006,36 @@ impl LookupContext {
         // one object per checkpoint and reader rank. Costs are optimistic over
         // source layouts; actual presence and per-layout costs are checked later.
         let reused: HashSet<_> = reused.iter().map(|p| (p.group_id, p.slot)).collect();
-        let mut group_costs = HashMap::new();
+        let group_count = layouts[0].groups.len();
+        let is_state: Vec<_> = (0..group_count)
+            .map(|g| state_groups.contains(&(g as u32)))
+            .collect();
+        let is_full: Vec<_> = (0..group_count)
+            .map(|g| full_history_groups.contains(&(g as u32)))
+            .collect();
+        let mut required_counts = vec![0u64; group_count];
+        let mut object_counts = vec![0usize; group_count];
         for object in &metadata.objects {
-            let group = object.key.group_id;
-            if group_costs.contains_key(&group) {
+            let group = object.key.group_id as usize;
+            let count = object_counts
+                .get_mut(group)
+                .ok_or_else(|| Error("query group outside reader layout".into()))?;
+            *count += 1;
+            if reused.contains(&(object.key.group_id, object.slot)) {
                 continue;
             }
+            if is_state[group] {
+                required_counts[group] = 1;
+            } else if is_full[group] {
+                required_counts[group] += 1;
+            }
+        }
+        let mut group_costs = HashMap::new();
+        for (group, &count) in object_counts.iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            let group = group as u32;
             let mut physical = HashMap::new();
             for layout in layouts {
                 let rank = layout.key_rank(group).map_err(|e| Error(e.to_string()))?;
@@ -991,20 +1055,18 @@ impl LookupContext {
         // Full history and one State checkpoint are a cheap admission trigger.
         // The exact matcher below includes window ranges and current local hits.
         let base_cost = |costs: &HashMap<u32, u64>| -> Result<u64, Error> {
-            let mut states = HashSet::new();
-            metadata.objects.iter().try_fold(0u64, |sum, object| {
-                let group = object.key.group_id;
-                if !state_groups.contains(&group) && !full_history_groups.contains(&group) {
-                    return Ok(sum);
-                }
-                if reused.contains(&(group, object.slot))
-                    || (state_groups.contains(&group) && !states.insert(group))
-                {
-                    return Ok(sum);
-                }
-                sum.checked_add(costs[&group])
-                    .ok_or_else(|| Error("source cost overflow".into()))
-            })
+            required_counts
+                .iter()
+                .enumerate()
+                .try_fold(0u64, |sum, (group, &count)| {
+                    if count == 0 {
+                        return Ok(sum);
+                    }
+                    count
+                        .checked_mul(costs[&(group as u32)])
+                        .and_then(|bytes| sum.checked_add(bytes))
+                        .ok_or_else(|| Error("source cost overflow".into()))
+                })
         };
         if base_cost(&group_costs)? > limits.max_prepare_bytes {
             if let Some(target) = registered {
@@ -1070,6 +1132,10 @@ impl LookupContext {
                             boundary,
                         )
                         .map_err(|e| Error(e.to_string()))?;
+                    object_counts.fill(0);
+                    for object in &metadata.objects {
+                        object_counts[object.key.group_id as usize] += 1;
+                    }
                 }
             }
         }
@@ -1249,6 +1315,7 @@ impl LookupContext {
         // Full, State and window objects at the same boundary share one hash
         // ordinal. Rank/source expansion below never hashes that string again.
         let hash_started = Instant::now();
+        let source_setup_ms = started.elapsed().as_secs_f64() * 1000.;
         let mut hashes = HashMap::<String, u32>::new();
         let mut hash_names = Vec::<Arc<str>>::new();
         let hash_indices: Vec<_> = metadata
@@ -1316,10 +1383,11 @@ impl LookupContext {
         let physical_counts: Vec<usize> = sources
             .iter()
             .map(|source| {
-                metadata
-                    .objects
+                object_counts
                     .iter()
-                    .map(|o| source.physical[&o.key.group_id].len())
+                    .enumerate()
+                    .filter(|(_, &count)| count != 0)
+                    .map(|(group, &count)| count * source.physical[&(group as u32)].len())
                     .sum()
             })
             .collect();
@@ -1329,7 +1397,6 @@ impl LookupContext {
         request.objects.reserve(total_physical);
         let mut key_components = Vec::with_capacity(total_physical);
         let mut indexed_slots = Vec::with_capacity(total_physical);
-        let mut state_objects = Vec::with_capacity(total_physical);
         let mut descriptions = Vec::with_capacity(total_physical);
         let mut prefix_names = Vec::<Arc<str>>::new();
         let mut prefix_ids = HashMap::new();
@@ -1358,8 +1425,8 @@ impl LookupContext {
             let family_ids = &source_family_ids[source_index];
             for (logical_index, logical) in metadata.objects.iter().enumerate() {
                 let group = logical.key.group_id;
-                let is_state = state_groups.contains(&group);
-                let is_full = full_history_groups.contains(&group);
+                let is_state = is_state[group as usize];
+                let is_full = is_full[group as usize];
                 let supplied =
                     logical.slot >= 0 && reused.contains(&(group, logical.slot)) && !is_state;
                 rank_indices.clear();
@@ -1388,16 +1455,14 @@ impl LookupContext {
                                 key: key.clone(),
                                 size: template.object.bytes,
                             });
-                            descriptions.push(Object {
+                            descriptions.push(QueryObject {
                                 key,
                                 slot: logical.slot,
                                 rank: template.object.rank,
                                 group_id: template.object.group_id,
                                 bytes: template.object.bytes,
-                                fragments: template.object.fragments.clone(),
                             });
                             indexed_slots.push((logical.key.group_id, logical.slot));
-                            state_objects.push(is_state);
                             index
                         });
                         if request.objects[index as usize].size != template.object.bytes {
@@ -1431,13 +1496,14 @@ impl LookupContext {
                     .iter()
                     .map(|&i| dependencies[i].indices.len())
                     .sum();
-                let mut indices = Vec::with_capacity(references);
-                for &index in &point.object_indices {
-                    dependencies[index]
-                        .indices
-                        .append_to(&physical_indices, &mut indices);
-                }
-                order_checkpoint_dependencies(&mut indices, &state_objects);
+                let indices = checkpoint_indices(
+                    point
+                        .object_indices
+                        .iter()
+                        .map(|&i| &dependencies[i].indices),
+                    &physical_indices,
+                    references,
+                );
                 checkpoints.push(offload::PrefixEntry {
                     position: point.max_tokens,
                     objects: indices,
@@ -1463,6 +1529,7 @@ impl LookupContext {
                 logical: dependencies,
             });
         }
+        let key_table_started = Instant::now();
         for ((object, description), key) in
             request
                 .objects
@@ -1478,7 +1545,9 @@ impl LookupContext {
             object.key = key.clone();
             description.key = key;
         }
+        let key_table_ms = key_table_started.elapsed().as_secs_f64() * 1000.;
         // The final transfer plan is materialized only for the selected hit.
+        let resolver_index_started = Instant::now();
         metadata.checkpoints.clear();
         let logical_indices: HashMap<_, _> = metadata
             .objects
@@ -1488,6 +1557,7 @@ impl LookupContext {
             .collect();
         let prompt = prompt.clone();
         let resolver = scheduler.clone();
+        let resolver_index_ms = resolver_index_started.elapsed().as_secs_f64() * 1000.;
         tracing::info!(
             stage = "physical_inventory",
             wall_ms = started.elapsed().as_secs_f64() * 1000.,
@@ -1495,9 +1565,12 @@ impl LookupContext {
             unique_hashes,
             physical_objects = request.objects.len(),
             layouts = request.layouts.len(),
+            source_setup_ms,
             hash_index_ms,
             object_expansion_ms,
             checkpoint_dependencies_ms,
+            key_table_ms,
+            resolver_index_ms,
             checkpoint_candidates = request
                 .layouts
                 .iter()
@@ -2273,30 +2346,35 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_probe_keeps_all_dependencies_and_prefers_sparse_state() {
-        let state_objects = [false, false, true, false, true, false, true];
-        for original in [
+    fn checkpoint_ranges_merge_overlaps_and_keep_noncontiguous_dependencies() {
+        for entries in [
             vec![],
-            vec![1, 0, 3, 1],
-            vec![6, 2, 4, 2],
-            vec![0, 1, 2, 3, 4, 5, 6, 1, 4],
-            vec![6, 5, 4, 3, 2, 1, 0, 5, 2],
+            vec![vec![]],
+            vec![vec![7, 8, 9], vec![1, 2, 3], vec![3, 4, 5]],
+            vec![vec![7, 2, 9], vec![2, 3, 4], vec![9, 1, 9]],
+            vec![vec![u32::MAX], vec![u32::MAX], vec![0, 1]],
         ] {
-            let expected: HashSet<_> = original.iter().copied().collect();
-            let mut indices = original;
-            order_checkpoint_dependencies(&mut indices, &state_objects);
-            assert_eq!(indices.iter().copied().collect::<HashSet<_>>(), expected);
-            assert_eq!(indices.len(), expected.len());
-            let first_window = indices
+            let mut shared = Vec::new();
+            let dependencies: Vec<_> = entries
                 .iter()
-                .position(|&i| !state_objects[i as usize])
-                .unwrap_or(indices.len());
-            assert!(indices[..first_window]
-                .iter()
-                .all(|&i| state_objects[i as usize]));
-            assert!(indices[first_window..]
-                .iter()
-                .all(|&i| !state_objects[i as usize]));
+                .map(|entry| DependencyIndices::new(entry, &mut shared))
+                .collect();
+            let expected: std::collections::BTreeSet<_> =
+                entries.iter().flatten().copied().collect();
+            for reverse in [false, true] {
+                let mut order: Vec<_> = dependencies.iter().collect();
+                if reverse {
+                    order.reverse();
+                }
+                assert_eq!(
+                    checkpoint_indices(
+                        order.into_iter(),
+                        &shared,
+                        entries.iter().map(Vec::len).sum()
+                    ),
+                    expected.iter().copied().collect::<Vec<_>>()
+                );
+            }
         }
     }
 

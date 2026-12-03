@@ -30,6 +30,17 @@ The caller still applies the native matcher to current local/Peer coverage and
 checks complete rank and resource dependencies before admission. There is no
 client-side progressive probing or per-candidate retry in this path.
 
+Within one read-only local probe, closed-history sweeps verify the common
+Device prefix and its contiguous Host extension once. Candidate recovery
+reuses those intervals and prepared keys, without expanding a history object
+list merely to decide the tier split. Window blocks, tails, State and any
+Host range below a window-lowered split still require their exact checks.
+These facts never survive the probe or changes to the cache state.
+Query inventories merge the groups' within-page history order, then append
+State boundaries in descending order. Checkpoint references consume that same
+State stream, including each group's own checkpoint spacing; they need no
+per-request sort of all objects or per-State-key lookup table.
+
 Storage query timing distinguishes queue residence, whole-query work, planning,
 Master RPC, and final metadata matching, with hit/miss/error outcomes. A query hit
 is a feasible plan, not proof of a completed read. Logical recovery metrics are
@@ -53,8 +64,11 @@ Full, State and window objects at a shared boundary reuse one content-hash
 ordinal. Source/rank expansion uses integer identities; consecutive rank
 dependencies are ranges, while shared or reordered identities retain their
 exact indices in one source buffer. This changes neither stored keys nor
-checkpoint granularity. Checkpoint probes put State before window history;
-all required groups and ranks must still be present before a hit is usable.
+checkpoint granularity or dependency probe order. All required groups and ranks
+must still be present before a hit is usable. Admission counts and group
+membership are computed once per logical inventory, rather than once per rank.
+Query objects contain identities and sizes; field slices and transfer objects
+are materialized only for the selected complete checkpoint.
 The ABI-4 companion explicitly advertises combined-query capability version 1;
 missing capability is an error rather than silent ordinary-query fallback.
 Ordinary metadata RPCs keep their 8192-key limit. The combined request is bounded

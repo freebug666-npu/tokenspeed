@@ -52,22 +52,25 @@ struct RecoveryRanges {
     std::vector<RecoveryRange> dependencies;
 };
 
+// The largest page-aligned Device prefix common to the closed history groups,
+// already checked against the same immutable cache state as FirstMissing.
+struct RecoveryClosedPrefix {
+    std::int32_t device_tokens;
+};
+
 // The matcher and persistent index use the same route rules. FirstMissing
 // returns past_end when the entire block interval is present. State is [0,1).
 // A range summary can answer without materializing any individual keys.
 template <typename FirstMissing>
 std::optional<RecoveryRanges> ResolveRecoveryRanges(const CacheStore& store, std::int32_t tokens, bool allow_host,
-                                                    bool include_state, const FirstMissing& first_missing) {
+                                                    bool include_state, const FirstMissing& first_missing,
+                                                    RecoveryClosedPrefix closed) {
     const auto page = store.PrefixGranularity();
     const auto tail = tokens % page;
     const auto full = tokens - tail;
-    auto split = full;
-    for (auto i : store.RoutingHistoryGroups()) {
-        const auto grain = store.Geometry()[i].BlockGranularity();
-        const auto missing = first_missing(i, 0, split / grain, CacheTier::kDevice);
-        const auto at = std::int64_t{missing} * grain;
-        split = static_cast<std::int32_t>(at - at % page);
-    }
+    _assert(closed.device_tokens >= 0 && closed.device_tokens % page == 0,
+            "verified closed coverage ends on a non-negative page boundary");
+    auto split = std::min(full, closed.device_tokens);
     for (auto i : store.MatchOrder()) {
         if (store.GroupIsState(i) || store.Groups()[i].Matcher().IsPrefixClosed()) continue;
         const auto window = store.SlidingWindowBlocks(static_cast<std::int32_t>(i), tokens);
@@ -121,6 +124,20 @@ std::optional<RecoveryRanges> ResolveRecoveryRanges(const CacheStore& store, std
         }
     }
     return result;
+}
+
+template <typename FirstMissing>
+std::optional<RecoveryRanges> ResolveRecoveryRanges(const CacheStore& store, std::int32_t tokens, bool allow_host,
+                                                    bool include_state, const FirstMissing& first_missing) {
+    const auto page = store.PrefixGranularity();
+    auto split = tokens - tokens % page;
+    for (auto i : store.RoutingHistoryGroups()) {
+        const auto grain = store.Geometry()[i].BlockGranularity();
+        const auto missing = first_missing(i, 0, split / grain, CacheTier::kDevice);
+        const auto at = std::int64_t{missing} * grain;
+        split = static_cast<std::int32_t>(at - at % page);
+    }
+    return ResolveRecoveryRanges(store, tokens, allow_host, include_state, first_missing, RecoveryClosedPrefix{split});
 }
 
 template <typename Contains>

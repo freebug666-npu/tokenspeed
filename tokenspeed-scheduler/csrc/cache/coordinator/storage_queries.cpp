@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <optional>
 #include <limits>
+#include <numeric>
 #include "cache/coordinator/recovery_route.h"
 #include <span>
 #include <stdexcept>
@@ -165,47 +166,64 @@ StoragePrefixPlan StorageQueries::PrefixQueryObjects(const PromptPrefix& prompt,
                                                      std::int32_t floor) const {
     ProfileSpan span{"StorageQueries::PrefixQueryObjects"};
     StoragePrefixPlan out;
-    std::vector<std::pair<std::int32_t, StoragePrefixObject>> ordered;
-    const auto pages = prompt.max_tokens / store_.PrefixGranularity();
+    const auto page_size = store_.PrefixGranularity();
+    const auto pages = prompt.max_tokens / page_size;
     const auto present = [&](const CacheKey& key) {
         const auto& index = store_.Groups()[key.group_id].Index();
         return index.Contains(store_.DevicePool(), key) ||
                (store_.HostPool() && index.Contains(*store_.HostPool(), key));
     };
+    struct HistoryBlock {
+        std::int32_t end_tokens;
+        std::size_t group;
+        std::int32_t offset, per_page;
+    };
+    // All pages have the same within-page history order. Sort that small
+    // geometry once, rather than sorting every request object by position.
+    std::vector<HistoryBlock> history;
+    std::size_t state_count = 0;
     for (const auto i : store_.MatchOrder()) {
         const auto& group = store_.Groups()[i];
         if (store_.GroupIsState(i)) {
-            for (std::int32_t page = 0; page < pages; ++page) {
-                const auto boundary = (page + 1) * store_.PrefixGranularity();
-                if (boundary <= floor || boundary % group.Spec().checkpoint_granularity != 0) continue;
-                ordered.push_back({boundary,
-                                   {CacheKey{.group_id = group.Id(), .content_hash = hashes[page], .page_offset = 0},
-                                    kPeerStateSlot}});
-            }
-        } else {
-            const auto grain = store_.Geometry()[i].BlockGranularity();
-            const auto per_page = store_.PrefixGranularity() / grain;
-            for (std::int32_t block = 0; block < prompt.max_tokens / grain; ++block) {
-                const CacheKey key{
-                    .group_id = group.Id(), .content_hash = hashes[block / per_page], .page_offset = block % per_page};
-                // Direct admission owns the complete local prefix, not
-                // incidental per-group hits above that boundary.
-                if ((block + 1) * grain <= floor && present(key)) continue;
-                ordered.push_back({(block + 1) * grain, {key, block}});
-            }
+            const auto step = std::lcm<std::int64_t>(page_size, group.Spec().checkpoint_granularity);
+            const auto count = static_cast<std::size_t>(prompt.max_tokens / step - floor / step);
+            _assert(count <= out.objects.max_size() - state_count, "State inventory exceeds size_t range");
+            state_count += count;
+            continue;
+        }
+        const auto grain = store_.Geometry()[i].BlockGranularity();
+        const auto per_page = page_size / grain;
+        for (std::int32_t offset = 0; offset < per_page; ++offset)
+            history.push_back({static_cast<std::int32_t>((std::int64_t{offset} + 1) * grain), i, offset, per_page});
+    }
+    std::ranges::stable_sort(history, {}, &HistoryBlock::end_tokens);
+    for (std::int32_t page = 0; page < pages; ++page) {
+        for (const auto& block : history) {
+            const auto index = std::int64_t{page} * block.per_page + block.offset;
+            _assert(index <= std::numeric_limits<std::int32_t>::max(), "history slot exceeds int32 range");
+            const CacheKey key{.group_id = store_.Groups()[block.group].Id(),
+                               .content_hash = hashes[page],
+                               .page_offset = block.offset};
+            // Preserve incidental holes below the complete local boundary.
+            if (std::int64_t{page} * page_size + block.end_tokens <= floor && present(key)) continue;
+            out.objects.push_back({key, static_cast<std::int32_t>(index)});
         }
     }
-    // Resolve history holes before probing checkpoints. Within State, prefer
-    // the longest boundary; an earlier absent State does not bound later ones.
-    std::ranges::stable_sort(ordered, [&](const auto& a, const auto& b) {
-        const bool a_state = store_.GroupIsState(a.second.key.group_id);
-        const bool b_state = store_.GroupIsState(b.second.key.group_id);
-        if (a_state != b_state) return !a_state;
-        return a_state ? a.first > b.first : a.first < b.first;
-    });
+    _assert(state_count <= out.objects.max_size() - out.objects.size(), "object inventory exceeds size_t range");
+    out.objects.reserve(out.objects.size() + state_count);
+    // Keep the existing stable order: history ascending, then State descending
+    // by boundary and in MatchOrder within each boundary.
+    for (std::int32_t page = pages; page > 0; --page) {
+        const auto boundary = static_cast<std::int32_t>(std::int64_t{page} * page_size);
+        if (boundary <= floor) break;
+        for (const auto i : store_.MatchOrder()) {
+            const auto& group = store_.Groups()[i];
+            if (!store_.GroupIsState(i) || boundary % group.Spec().checkpoint_granularity != 0) continue;
+            out.objects.push_back(
+                {CacheKey{.group_id = group.Id(), .content_hash = hashes[page - 1], .page_offset = 0}, kPeerStateSlot});
+        }
+    }
     out.max_tokens = prompt.max_tokens;
-    out.objects.reserve(ordered.size());
-    for (auto& [boundary, object] : ordered) out.objects.push_back(std::move(object));
     return out;
 }
 
@@ -223,16 +241,26 @@ std::vector<StoragePrefixCheckpoint> StorageQueries::CheckpointQueryIndices(
         if (!store_.GroupIsState(i) && !store_.Groups()[i].Matcher().IsPrefixClosed())
             window_indices[i].resize(prompt.max_tokens / store_.Geometry()[i].BlockGranularity(), missing);
     }
-    std::unordered_map<CacheKey, std::size_t, CacheKeyHash> state_indices;
-    for (std::size_t i = 0; i < inventory.size(); ++i) {
-        const auto& object = inventory[i];
+    // State is already a descending boundary stream. Consume its indices in
+    // that order; no hash table or repeated State key construction is needed.
+    std::vector<std::size_t> state_indices(store_.NumStateGroups() > 0 ? store_.Groups().size() : 0, missing);
+    std::size_t state_cursor = 0;
+    for (; state_cursor < inventory.size(); ++state_cursor) {
+        const auto& object = inventory[state_cursor];
         const auto group = object.key.group_id;
-        if (!window_indices[group].empty())
-            window_indices[group][object.slot] = i;
-        else if (store_.GroupIsState(group))
-            state_indices.insert_or_assign(object.key, i);
+        if (store_.GroupIsState(group)) break;
+        if (!window_indices[group].empty()) window_indices[group][object.slot] = state_cursor;
     }
     for (auto full = prompt.max_tokens; full > floor; full -= page_size) {
+        for (const auto i : store_.MatchOrder()) {
+            if (!store_.GroupIsState(i)) continue;
+            state_indices[i] = missing;
+            if (full % store_.Groups()[i].Spec().checkpoint_granularity != 0) continue;
+            _assert(state_cursor < inventory.size() && inventory[state_cursor].key.group_id == i &&
+                        inventory[state_cursor].key.content_hash == hashes[full / page_size - 1],
+                    "State inventory follows descending boundaries and group order");
+            state_indices[i] = state_cursor++;
+        }
         if (full % store_.CheckpointGranularity() != 0) continue;
         StoragePrefixCheckpoint point{full, {}};
         bool aligned = true;
@@ -243,9 +271,7 @@ std::vector<StoragePrefixCheckpoint> StorageQueries::CheckpointQueryIndices(
                     aligned = false;
                     break;
                 }
-                const CacheKey key{.group_id = group.Id(), .content_hash = hashes[full / page_size - 1]};
-                const auto index = state_indices.find(key);
-                if (index != state_indices.end()) point.object_indices.push_back(index->second);
+                if (state_indices[i] != missing) point.object_indices.push_back(state_indices[i]);
             } else if (!window_indices[i].empty()) {
                 const auto grain = store_.Geometry()[i].BlockGranularity();
                 const auto window = store_.SlidingWindowBlocks(static_cast<std::int32_t>(i), full);
@@ -262,6 +288,7 @@ std::vector<StoragePrefixCheckpoint> StorageQueries::CheckpointQueryIndices(
         }
         if (aligned) result.push_back(std::move(point));
     }
+    _assert(state_cursor == inventory.size(), "every State inventory entry belongs to its boundary");
     return result;
 }
 

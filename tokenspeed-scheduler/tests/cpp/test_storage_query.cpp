@@ -1080,3 +1080,102 @@ TEST(StorageDirectPrefixTest, CompleteLocalPrefixRemainsReusableWithoutDuplicate
     EXPECT_EQ(std::ranges::count_if(matched.objects, [](const auto& o) { return o.key.group_id == 0; }), 4);
 }
 }  // namespace tokenspeed::test
+
+namespace tokenspeed::test {
+TEST(StorageDirectPrefixTest, LongHostHistoryStillRequiresEveryWindowAndStateDependency) {
+    for (const std::int32_t grain : {64, 128, 256}) {
+        for (const std::int32_t point : {4, 20, 63}) {
+            // A missing window or sink cannot be inferred from the already
+            // verified Full history; each checkpoint still needs its own keys.
+            for (const int missing : {-1, 0, 1}) {
+                auto specs = FullAndStates(grain, grain / 2, 2);
+                specs.push_back({.attn_kind = AttnKind::kSlidingWindow,
+                                 .sliding_window = grain * 2,
+                                 .sink_tokens = grain / 2,
+                                 .cache_blocks_per_lcm_block = 2,
+                                 .block_granularity = grain / 2});
+                QueryCache cache(grain, specs, 256);
+                QueryPrompt prompt(64 * grain, grain);
+                const auto prefix = prompt.Prefix(64 * grain, false);
+                std::vector<CacheKey> history;
+                for (const auto& hash : prompt.hashes)
+                    for (std::int32_t offset : {0, 1})
+                        history.push_back({.group_id = 0, .content_hash = ContentHash{hash}, .page_offset = offset});
+                cache.Warm(history);
+                const auto checkpoint =
+                    cache.coordinator.Storage().SharedPrefixObjects(prompt.Prefix(point * grain, false), 1024);
+                std::vector<CacheKey> dependencies;
+                for (const auto& object : checkpoint.objects) {
+                    if (object.key.group_id == 0) continue;
+                    if (object.key.group_id == 3 &&
+                        ((missing == 0 && object.slot == 0) || (missing == 1 && object.slot == point * 2 - 1)))
+                        continue;
+                    dependencies.push_back(object.key);
+                }
+                cache.Warm(dependencies);
+                const auto probe = cache.coordinator.Prober().ProbePromptPrefix(prefix);
+                EXPECT_EQ(std::max(probe.device.num_common_tokens, probe.host.num_common_tokens),
+                          missing < 0 ? point * grain : 0)
+                    << "grain=" << grain << " checkpoint=" << point << " missing=" << missing;
+                const auto inventory = cache.coordinator.Storage().PrefixQueryInventory(prefix);
+                EXPECT_EQ(inventory.first.max_tokens, 64 * grain);
+            }
+        }
+    }
+}
+
+TEST(StorageDirectPrefixTest, InventoryKeepsMixedBlockOrderAndSparseStateBoundaries) {
+    for (const std::int32_t grain : {64, 128, 256}) {
+        auto specs = FullAndStates(grain, grain / 2, 2);
+        specs[1].checkpoint_granularity = 3 * grain;
+        specs[2].checkpoint_granularity = 3 * grain;
+        specs.push_back({.attn_kind = AttnKind::kSlidingWindow,
+                         .sliding_window = 2 * grain,
+                         .sink_tokens = grain / 4,
+                         .cache_blocks_per_lcm_block = 4,
+                         .block_granularity = grain / 4});
+        QueryCache cache(grain, specs, 128);
+        QueryPrompt prompt(12 * grain, grain);
+        const auto inventory = cache.coordinator.Storage().PrefixQueryInventory(prompt.Prefix(12 * grain, false));
+        bool state_started = false;
+        std::int32_t previous_history = 0;
+        std::int32_t previous_state = 12 * grain;
+        for (const auto& object : inventory.first.objects) {
+            const auto group = object.key.group_id;
+            const auto hash = std::ranges::find(prompt.hashes, object.key.content_hash.ToString());
+            ASSERT_NE(hash, prompt.hashes.end());
+            const auto page = static_cast<std::int32_t>(hash - prompt.hashes.begin());
+            if (group == 1 || group == 2) {
+                state_started = true;
+                const auto boundary = (page + 1) * grain;
+                EXPECT_EQ(boundary % specs[group].checkpoint_granularity, 0);
+                EXPECT_LE(boundary, previous_state);
+                previous_state = boundary;
+                EXPECT_EQ(object.slot, kPeerStateSlot);
+            } else {
+                EXPECT_FALSE(state_started);
+                const auto block_grain = specs[group].block_granularity;
+                const auto boundary = (object.slot + 1) * block_grain;
+                EXPECT_GE(boundary, previous_history);
+                previous_history = boundary;
+                EXPECT_EQ(object.slot, page * (grain / block_grain) + object.key.page_offset);
+            }
+        }
+        ASSERT_EQ(inventory.second.size(), 4u);
+        for (const auto& point : inventory.second) {
+            EXPECT_EQ(point.max_tokens % (3 * grain), 0);
+            for (std::uint32_t group : {1, 2}) {
+                EXPECT_EQ(
+                    std::ranges::count_if(point.object_indices,
+                                          [&](auto i) { return inventory.first.objects[i].key.group_id == group; }),
+                    1);
+                for (const auto i : point.object_indices) {
+                    const auto& key = inventory.first.objects[i].key;
+                    if (key.group_id == group)
+                        EXPECT_EQ(key.content_hash, ContentHash{prompt.hashes[point.max_tokens / grain - 1]});
+                }
+            }
+        }
+    }
+}
+}  // namespace tokenspeed::test

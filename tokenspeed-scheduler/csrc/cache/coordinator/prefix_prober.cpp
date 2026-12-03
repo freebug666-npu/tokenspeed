@@ -674,9 +674,6 @@ PrefixProber::HostSuffixProbe PrefixProber::ProbeHostSuffix(
             .num_common_tokens;
     host = PrefixProbe::Tier{};
     host.per_group.resize(store_.Groups().size());
-    std::vector<ContentHash> recovery_hashes;
-    recovery_hashes.reserve(prompt.prefix_hashes.size());
-    for (const auto& hash : prompt.prefix_hashes) recovery_hashes.emplace_back(hash);
     bool kv_settled = !has_kv;
     const auto visit = [&](std::int32_t page_tokens, std::int32_t tail_tokens, const ContentHash& published_hash) {
         const std::int32_t boundary = page_tokens + tail_tokens;
@@ -684,13 +681,48 @@ PrefixProber::HostSuffixProbe PrefixProber::ProbeHostSuffix(
                                                      published_hash, /*allow_host=*/true, extra_hits)) {
             return true;
         }
-        const auto route = ResolveRecoveryRoute(
-            store_, recovery_hashes, published_hash, boundary, /*allow_host=*/true, /*include_state=*/false,
-            [&](const CacheKey& key, CacheTier tier) {
-                const auto& index = store_.Groups()[key.group_id].Index();
-                return tier == CacheTier::kDevice ? index.Contains(store_.DevicePool(), key)
-                                                  : PrefixKeyIsHit(index, *store_.HostPool(), key, extra_hits);
-            });
+        // The closed history sweeps above already verified Device [0, D) and
+        // Host [D, H). Reuse those facts for every candidate in this probe:
+        // rescanning long Full history per missing State/window is quadratic.
+        // Window blocks and a lowered split below D still need exact checks.
+        const auto route = ResolveRecoveryRanges(
+            store_, boundary, /*allow_host=*/true, /*include_state=*/false,
+            [&](std::size_t i, std::int32_t first, std::int32_t end, CacheTier tier) {
+                const auto& group = store_.Groups()[i];
+                const auto grain = store_.Geometry()[i].BlockGranularity();
+                const auto full_blocks = page_tokens / grain;
+                const auto device_end = std::min(full_blocks, device_kv_tokens / grain);
+                const auto host_end = std::min(full_blocks, host_kv_end_tokens / grain);
+                const auto& index = group.Index();
+                while (first < end) {
+                    if (group.Matcher().IsPrefixClosed()) {
+                        if (tier == CacheTier::kDevice && first < device_end) {
+                            first = std::min(end, device_end);
+                            continue;
+                        }
+                        if (tier == CacheTier::kHost && first >= device_kv_tokens / grain && first < host_end) {
+                            first = std::min(end, host_end);
+                            continue;
+                        }
+                    }
+                    const auto holds = [&](const CacheKey& key) {
+                        return tier == CacheTier::kDevice ? index.Contains(store_.DevicePool(), key)
+                                                          : PrefixKeyIsHit(index, *store_.HostPool(), key, extra_hits);
+                    };
+                    if (first < full_blocks) {
+                        if (!holds(group_keys[i][static_cast<std::size_t>(first)])) return first;
+                    } else {
+                        const CacheKey key{
+                            .group_id = group.Id(),
+                            .content_hash = published_hash,
+                            .page_offset = first % store_.BlocksPerBoundary(static_cast<std::int32_t>(i))};
+                        if (!holds(key)) return first;
+                    }
+                    ++first;
+                }
+                return end;
+            },
+            RecoveryClosedPrefix{closed_order.empty() ? page_tokens : device_kv_tokens});
         if (!route) return true;
         // State-only routes have no Device KV prefix, even when every empty
         // history dependency is satisfied by the resolver.
