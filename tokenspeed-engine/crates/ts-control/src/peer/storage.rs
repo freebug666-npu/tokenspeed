@@ -419,7 +419,6 @@ fn checkpoint_indices<'a>(
 /// One linear object inventory and the native matcher's interpretation of hits.
 pub struct LookupPlan {
     request: Option<Arc<offload::PrefixQuery>>,
-    indexed_slots: Vec<(u32, i32)>,
     indexed_resolve: Option<Arc<IndexedResolver>>,
     /// Build the sparse inventory only when the complete boundary is unavailable.
     pub recovery: Option<Arc<dyn Fn(&QueryRows) -> Result<LookupPlan, Error> + Send + Sync>>,
@@ -481,7 +480,6 @@ impl From<Vec<PrefixPlan>> for LookupPlan {
         }
         Self {
             request: None,
-            indexed_slots: Vec::new(),
             indexed_resolve: None,
             recovery: None,
             history: None,
@@ -618,11 +616,12 @@ fn combined_query<B: Backend>(
     // it to this transaction without changing the immutable key indices.
     let reused_pages: HashSet<_> = reused.iter().map(|p| (p.group_id, p.slot)).collect();
     let supplied: HashSet<u32> = plan
-        .indexed_slots
+        .objects
+        .tags
         .iter()
         .enumerate()
-        .filter_map(|(i, &(group, slot))| {
-            (slot >= 0 && reused_pages.contains(&(group, slot))).then_some(i as u32)
+        .filter_map(|(i, tag)| {
+            (tag.slot >= 0 && reused_pages.contains(&(tag.group_id, tag.slot))).then_some(i as u32)
         })
         .collect();
     let needs_trim = !supplied.is_empty()
@@ -1488,7 +1487,6 @@ impl LookupContext {
             ObjectOrdinals::new(families.len(), contents.len(), total_physical);
         let mut object_sizes = Vec::with_capacity(total_physical);
         let mut key_components = Vec::with_capacity(total_physical);
-        let mut indexed_slots = Vec::with_capacity(total_physical);
         let mut query_tags = Vec::with_capacity(total_physical);
         let mut prefix_names = Vec::<Arc<str>>::new();
         let mut prefix_ids = HashMap::new();
@@ -1515,6 +1513,21 @@ impl LookupContext {
             let mut dependencies = Vec::with_capacity(metadata.objects.len());
             let mut full = BTreeMap::<i32, Vec<u32>>::new();
             let family_ids = &source_family_ids[source_index];
+            // Group/rank routes are constant across every content hash. Resolve
+            // the maps once instead of repeating them for each logical object.
+            let physical_groups: Vec<_> = (0..group_count)
+                .map(|group| {
+                    let group = group as u32;
+                    source.physical.get(&group).map(|physical| {
+                        physical
+                            .iter()
+                            .map(|&index| {
+                                (&source.groups[&group][index], family_ids[&group][index])
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
             for (logical_index, logical) in metadata.objects.iter().enumerate() {
                 let group = logical.key.group_id;
                 let is_state = is_state[group as usize];
@@ -1524,17 +1537,17 @@ impl LookupContext {
                 rank_indices.clear();
                 let mut bytes = 0u64;
                 if !supplied {
-                    let physical = &source.physical[&group];
-                    let templates = &source.groups[&group];
-                    let family_ids = &family_ids[&group];
+                    let physical = physical_groups[group as usize]
+                        .as_ref()
+                        .ok_or_else(|| Error("missing physical query group".into()))?;
                     let hash = hash_indices[logical_index];
-                    let suffix = templates[0]
+                    let suffix = physical[0]
+                        .0
                         .suffixes
                         .binary_search_by_key(&logical.key.page_offset, |(offset, _, _)| *offset)
                         .map_err(|_| Error("missing query object ordinal".into()))?;
-                    for &t in physical {
-                        let template = &templates[t];
-                        let identity = (family_ids[t], content_indices[logical_index]);
+                    for &(template, family) in physical {
+                        let identity = (family, content_indices[logical_index]);
                         let index = object_indices.get_or_insert_with(identity, || {
                             key_components.push((
                                 source_prefixes[source_index],
@@ -1548,7 +1561,6 @@ impl LookupContext {
                                 rank: template.object.rank,
                                 group_id: template.object.group_id,
                             });
-                            indexed_slots.push((logical.key.group_id, logical.slot));
                             index
                         });
                         if object_sizes[index as usize] != template.object.bytes {
@@ -1767,7 +1779,6 @@ impl LookupContext {
         let objects = QueryInventory::new(request.clone(), query_tags);
         Ok(LookupPlan {
             request: Some(request),
-            indexed_slots,
             indexed_resolve: Some(indexed_resolve.clone()),
             objects,
             recovery: None,

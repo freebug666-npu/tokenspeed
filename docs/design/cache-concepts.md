@@ -71,6 +71,8 @@ Query objects contain identities and sizes; field slices and transfer objects
 are materialized only for the selected complete checkpoint.
 Landing coordinates share the immutable RPC request's key storage; they do not
 retain another key handle and byte count for every physical rank object.
+Late Peer composition uses those same landing coordinates. Source group/rank
+routes are resolved once before expanding content identities.
 Physical query objects are constructed once after the shared key table is ready.
 Adjacent objects reuse the exact preceding hash identity during export and
 interning. Logical dependency lookup uses the same bounded ordinal workspace;
