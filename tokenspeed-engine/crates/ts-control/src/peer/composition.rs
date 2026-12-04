@@ -80,12 +80,14 @@ struct Landing {
     hot_end: i32,
     started_us: i64,
     storage_terminal_us: Option<i64>,
+    terminal_us: i64,
 }
 pub(super) struct StorageRestore {
     pub request: String,
     pub tokens: u64,
     pub seconds: f64,
     pub complete: bool,
+    pub ready_seconds: f64,
 }
 #[derive(Default)]
 pub(super) struct Landings {
@@ -177,6 +179,7 @@ impl Landings {
                         .unwrap_or(primary.begin_tokens),
                     started_us: now_us,
                     storage_terminal_us: None,
+                    terminal_us: now_us,
                 },
             );
         }
@@ -240,6 +243,9 @@ impl Landings {
             if event.lease == group.storage && matches!(part.state, State::Retired(_)) {
                 group.storage_terminal_us.get_or_insert(event.terminal_us);
             }
+            if matches!(part.state, State::Retired(_)) {
+                group.terminal_us = group.terminal_us.max(event.terminal_us);
+            }
             if group
                 .parts
                 .values()
@@ -276,6 +282,8 @@ impl Landings {
                         .max(0) as f64
                         / 1e6,
                     complete: ok,
+                    ready_seconds: group.terminal_us.saturating_sub(group.started_us).max(0) as f64
+                        / 1e6,
                 });
                 joined.push(PeerEventView {
                     kind: if group.frozen {
@@ -318,6 +326,7 @@ mod tests {
                 hot_end: 16,
                 started_us: 100,
                 storage_terminal_us: None,
+                terminal_us: 100,
                 parts: [
                     (
                         lease(1),
@@ -428,6 +437,7 @@ mod tests {
                     assert_eq!(observed.complete, hot_ok && storage_ok);
                     assert_eq!(observed.tokens, if hot_ok && storage_ok { 16 } else { 0 });
                     assert_eq!(observed.seconds, 0.0003);
+                    assert_eq!(observed.ready_seconds, 0.0005);
                     assert!(joined
                         .advance(&mut PeerRound::default())
                         .unwrap()
@@ -454,6 +464,7 @@ mod tests {
         assert_eq!(observations.len(), 1);
         assert_eq!(observations[0].tokens, 24);
         assert_eq!(observations[0].seconds, 0.0003);
+        assert_eq!(observations[0].ready_seconds, 0.0003);
         assert!(observations[0].complete);
     }
     #[test]

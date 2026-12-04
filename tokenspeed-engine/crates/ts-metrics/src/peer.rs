@@ -26,6 +26,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Physical payload classes counted while building an L3 landing's read spans.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StorageReadTraffic {
+    /// Bytes actually copied for Full-attention fields, across their layers.
+    pub full_kv_bytes: u64,
+    /// Bytes copied for snapshot State, including convolution state fields.
+    pub state_bytes: u64,
+    /// Bytes copied for other cache semantics, such as sliding windows.
+    pub other_bytes: u64,
+}
+
 /// Holds a shard's outstanding bytes from enqueue until retirement or cancellation.
 pub struct QueuedPeerRead {
     metrics: Arc<PeerMetrics>,
@@ -33,9 +44,19 @@ pub struct QueuedPeerRead {
     member: usize,
     bytes: u64,
     queued: Instant,
+    storage_traffic: StorageReadTraffic,
 }
 
 impl QueuedPeerRead {
+    /// Record already computed payload sizes; this does not walk the read spans.
+    pub fn with_storage_traffic(mut self, traffic: StorageReadTraffic) -> Self {
+        self.storage_traffic = traffic;
+        self
+    }
+    /// Whether this shard belongs to a prepared L3 landing.
+    pub fn is_storage(&self) -> bool {
+        self.holder.starts_with("l3@")
+    }
     /// Record a completed transport call: of its bytes, `host_bytes` read from
     /// the holder's Host pool and `disk_bytes` pushed from its Disk tier, the
     /// rest read from its Device. Dropping the guard also retires its bytes.
@@ -47,10 +68,57 @@ impl QueuedPeerRead {
         disk_bytes: u64,
         ok: bool,
     ) {
+        self.finish_for("", started, elapsed, elapsed, host_bytes, disk_bytes, ok);
+    }
+
+    /// As `finish`, with the reader's lease key for request-correlated logs.
+    pub fn finish_for(
+        self,
+        lease: &str,
+        started: Instant,
+        elapsed: Duration,
+        transport: Duration,
+        host_bytes: u64,
+        disk_bytes: u64,
+        ok: bool,
+    ) {
+        if self.is_storage() && !lease.is_empty() {
+            tracing::info!(event="ts_l3_read_shard", lease_id=lease, holder=%self.holder,
+                member=self.member, bytes=self.bytes,
+                queue_s=started.duration_since(self.queued).as_secs_f64(),
+                service_s=elapsed.as_secs_f64(), read_s=transport.as_secs_f64(),
+                full_kv_bytes=self.storage_traffic.full_kv_bytes,
+                state_bytes=self.storage_traffic.state_bytes,
+                other_bytes=self.storage_traffic.other_bytes,
+                success=ok, "L3 rank read completed");
+        }
+        if self.is_storage() && ok {
+            for (kind, bytes) in [
+                ("full_kv", self.storage_traffic.full_kv_bytes),
+                ("state", self.storage_traffic.state_bytes),
+                ("other", self.storage_traffic.other_bytes),
+            ] {
+                if bytes > 0 {
+                    self.metrics.storage_read_bytes.inc(
+                        &[
+                            &self.metrics.model,
+                            &self.metrics.app,
+                            &self.metrics.dp,
+                            kind,
+                        ],
+                        bytes as f64,
+                    );
+                }
+            }
+        }
         self.metrics.shard(
             &self,
             started.duration_since(self.queued).as_secs_f64(),
-            elapsed.as_secs_f64(),
+            if self.is_storage() {
+                transport.as_secs_f64()
+            } else {
+                elapsed.as_secs_f64()
+            },
             host_bytes,
             disk_bytes,
             ok,
@@ -88,6 +156,7 @@ pub struct PeerMetrics {
     physical: Metric,
     bytes: Metric,
     source_bytes: Metric,
+    storage_read_bytes: Metric,
     outstanding: Metric,
     loads: Mutex<HashMap<(String, usize), u64>>,
 }
@@ -117,6 +186,12 @@ impl PeerMetrics {
                 "tokenspeed:l3_restored_tokens",
                 "Additional prefix tokens made reusable by a successful L3 landing, excluding local and hot Peer coverage, counted once per logical request.",
                 base, TOKENS,
+            ),
+            storage_read_bytes: Metric::counter(
+                exporter,
+                "tokenspeed:l3_read_payload_bytes",
+                "Successful L3 READ payload bytes by cache semantics; physical bytes across reader ranks, not reusable prefix tokens.",
+                &["model_name", "app_key", "dp_rank", "kind"],
             ),
             error: Metric::histogram(
                 exporter,
@@ -272,6 +347,7 @@ impl PeerMetrics {
             member,
             bytes,
             queued: Instant::now(),
+            storage_traffic: StorageReadTraffic::default(),
         }
     }
 

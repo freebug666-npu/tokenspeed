@@ -2275,12 +2275,38 @@ pub fn prepare<B: Backend>(
     {
         return Err(Error("invalid preparation limits".into()));
     }
+    let started = Instant::now();
     let jobs = prepare_jobs(hit.unique, limits)?;
-    let mut batches = Vec::new();
-    for (endpoint, keys, sizes, generations) in jobs {
-        let source = backend.prepare(&endpoint, &keys, &sizes, &generations)?;
-        batches.push(Batch { keys, source });
-    }
+    let plan_seconds = started.elapsed().as_secs_f64();
+    let requested_batches = jobs.len();
+    let mut rpc_seconds = 0.;
+    let mut completed_batches = 0;
+    let result = (|| {
+        let mut batches = Vec::new();
+        for (endpoint, keys, sizes, generations) in jobs {
+            let called = Instant::now();
+            let result = backend.prepare(&endpoint, &keys, &sizes, &generations);
+            rpc_seconds += called.elapsed().as_secs_f64();
+            let source = result?;
+            completed_batches += 1;
+            batches.push(Batch { keys, source });
+        }
+        Ok::<_, Error>(batches)
+    })();
+    // One summary per preparation, not per object or batch. RPC time includes
+    // provider staging; its server-side queue/I/O timers are nested within it.
+    tracing::info!(
+        event = "ts_l3_source_batches",
+        requested_batches,
+        completed_batches,
+        bytes = hit.bytes,
+        plan_s = plan_seconds,
+        rpc_s = rpc_seconds,
+        total_s = started.elapsed().as_secs_f64(),
+        success = result.is_ok(),
+        "L3 source batch preparation"
+    );
+    let batches = result?;
     Ok(Some(PreparedPrefix {
         plan: hit.plan,
         batches,

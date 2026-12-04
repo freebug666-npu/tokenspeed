@@ -1436,6 +1436,8 @@ impl Protocol {
                 continue;
             }
             let fetch = landing.fetch();
+            let planning_started = Instant::now();
+            let mut storage_traffic = ts_metrics::StorageReadTraffic::default();
             if let Some(metrics) = &self.read_metrics {
                 metrics.fence(
                     &fetch.holder,
@@ -1449,14 +1451,22 @@ impl Protocol {
                     .ok_or_else(|| "missing prepared owner".to_owned())
                     .and_then(|objects| {
                         let spans = match &self.storage_layout {
-                            Some(layout) => prepared::read_spans_registered(
+                            Some(layout) => prepared::read_spans_registered_observed(
                                 objects,
                                 layout,
                                 self.member,
                                 &fetch.destinations,
-                            ),
+                            )
+                            .map(|(spans, traffic)| {
+                                storage_traffic = traffic;
+                                spans
+                            }),
                             None => {
                                 prepared::read_spans(objects, &self.geometry, &fetch.destinations)
+                                    .inspect(|spans| {
+                                        storage_traffic.other_bytes =
+                                            spans.values().map(|span| span.total_bytes()).sum()
+                                    })
                             }
                         };
                         spans
@@ -1508,18 +1518,31 @@ impl Protocol {
                     })
             };
             self.reading.insert(request.clone());
+            if fetch.holder.starts_with("l3@") {
+                let seconds = planning_started.elapsed().as_secs_f64();
+                let outcome = if job.is_ok() { "ok" } else { "error" };
+                if let Some(metrics) = &self.read_metrics {
+                    metrics.stage("l3_read_plan", outcome, seconds);
+                }
+                tracing::info!(event="ts_l3_read_plan", rid=%fetch.request_id,
+                    lease_id=fetch.lease.id, member=self.member,
+                    elapsed_s=seconds, outcome, destinations=fetch.destinations.len(),
+                    "L3 rank read plan");
+            }
             match job {
                 Ok((sources, push)) => {
                     let observation = self.read_metrics.as_ref().map(|metrics| {
-                        metrics.queue_read(
-                            fetch.holder.clone(),
-                            self.member,
-                            sources
-                                .iter()
-                                .map(|(_, spans)| spans.total_bytes())
-                                .sum::<u64>()
-                                + push.as_ref().map_or(0, PushJob::bytes),
-                        )
+                        metrics
+                            .queue_read(
+                                fetch.holder.clone(),
+                                self.member,
+                                sources
+                                    .iter()
+                                    .map(|(_, spans)| spans.total_bytes())
+                                    .sum::<u64>()
+                                    + push.as_ref().map_or(0, PushJob::bytes),
+                            )
+                            .with_storage_traffic(storage_traffic)
                     });
                     self.reads.lock().submit_observed(
                         ReadJob {

@@ -107,6 +107,7 @@ pub struct Landing {
     started_us: i64,
     failure: Option<&'static str>,
     phase_us: i64,
+    phase_durations_us: [i64; 5],
     phase: Phase,
     deadline_us: i64,
     last_renewal_us: i64,
@@ -152,6 +153,7 @@ impl Landing {
                 started_us: now_us,
                 failure: None,
                 phase_us: now_us,
+                phase_durations_us: [0; 5],
                 phase,
                 last_renewal_us: now_us,
                 retried_release: false,
@@ -217,6 +219,26 @@ impl Landing {
                 self.failure = Some(stage);
             }
             metrics.stage(stage, outcome, (now_us - self.phase_us) as f64 / 1e6);
+            if self.fetch.holder.starts_with("l3@") {
+                let index = match stage {
+                    "layout" => 0,
+                    "pin" => 1,
+                    "read_agreement" => 2,
+                    "release" => 3,
+                    _ => 4,
+                };
+                self.phase_durations_us[index] += now_us.saturating_sub(self.phase_us).max(0);
+                if matches!(next, Phase::Done(_)) {
+                    tracing::info!(event="ts_l3_restore_phases", rid=%self.fetch.request_id,
+                        lease_id=self.fetch.lease.id, outcome,
+                        begin_tokens=self.fetch.begin_tokens, end_tokens=self.fetch.end_tokens,
+                        layout_us=self.phase_durations_us[0], prepare_us=self.phase_durations_us[1],
+                        read_agreement_us=self.phase_durations_us[2], release_us=self.phase_durations_us[3],
+                        quarantine_us=self.phase_durations_us[4],
+                        total_us=now_us.saturating_sub(self.started_us).max(0),
+                        "L3 restore phases");
+                }
+            }
             if let Phase::Done(end) = next {
                 metrics.stage(
                     "landing",

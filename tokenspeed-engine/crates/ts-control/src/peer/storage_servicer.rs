@@ -192,6 +192,11 @@ impl<B: Backend> Shared<B> {
                     "l3_control_queue"
                 };
                 metrics.stage(stage, "ok", waited.as_secs_f64());
+                if let Request::Pin { lease } = &command.request {
+                    tracing::debug!(event="ts_l3_prepare_queue", lease_id=lease.id,
+                        reader=%lease.reader, elapsed_s=waited.as_secs_f64(),
+                        "L3 source preparation queue");
+                }
             }
         }
         if lookup {
@@ -740,6 +745,10 @@ fn handle<B: Backend>(
                 records.insert(lease.clone(), record);
                 return answer(settings, lease, PeerAnswerKind::Pin, 0, false);
             }
+            let _span = tracing::info_span!("L3Prepare", reader=%lease.reader,
+                lease_id=lease.id, tokens=record.boundary)
+            .entered();
+            let started = Instant::now();
             let reading = match record.state {
                 State::Queried(hit) => match destinations.as_ref() {
                     Some(pages) => hit.restrict_to(pages),
@@ -750,13 +759,29 @@ fn handle<B: Backend>(
                 .and_then(|ready| ready.begin_read()),
                 State::Reading(reading) => Ok(reading),
             };
+            let observe_prepare = |outcome, descriptors_s: f64| {
+                let seconds = started.elapsed().as_secs_f64();
+                if let Some(metrics) = metrics {
+                    metrics.stage("l3_source_prepare", outcome, seconds);
+                }
+                tracing::info!(
+                    event = "ts_l3_source_prepare",
+                    elapsed_s = seconds,
+                    descriptors_s,
+                    outcome,
+                    members = settings.members,
+                    "L3 source preparation"
+                );
+            };
             let reading = match reading {
                 Ok(reading) => reading,
                 Err(error) => {
+                    observe_prepare("error", 0.);
                     tracing::warn!(lease_id=lease.id, %error, "L3 source preparation failed");
                     return answer(settings, lease, PeerAnswerKind::Pin, 0, false);
                 }
             };
+            let descriptors_started = Instant::now();
             let ranks = (0..settings.members)
                 .map(|rank| reading.objects(rank))
                 .collect::<Result<Vec<_>, _>>();
@@ -765,10 +790,12 @@ fn handle<B: Backend>(
                 Err(error) => {
                     // A duplicate PIN may mean the reader already started. Do
                     // not manufacture retirement on malformed descriptors.
+                    observe_prepare("error", descriptors_started.elapsed().as_secs_f64());
                     tracing::warn!(lease_id=lease.id, %error, "L3 prepared rank descriptors unavailable");
                     return answer(settings, lease, PeerAnswerKind::Pin, 0, false);
                 }
             };
+            observe_prepare("ok", descriptors_started.elapsed().as_secs_f64());
             record.state = State::Reading(reading);
             record.destinations = destinations;
             let boundary = record.boundary;

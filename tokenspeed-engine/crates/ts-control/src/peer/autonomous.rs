@@ -344,8 +344,13 @@ impl Peer {
             if self.member == 0 {
                 if let Some(metrics) = &self.metrics {
                     metrics.storage_restore(restore.tokens, restore.seconds, restore.complete);
+                    metrics.stage(
+                        "l3_restore_ready",
+                        if restore.complete { "ok" } else { "failed" },
+                        restore.ready_seconds,
+                    );
                 }
-                tracing::info!(event="ts_l3_restore_finished", rid=%restore.request, restored_tokens=restore.tokens, elapsed_s=restore.seconds, success=restore.complete);
+                tracing::info!(event="ts_l3_restore_finished", rid=%restore.request, restored_tokens=restore.tokens, elapsed_s=restore.seconds, ready_s=restore.ready_seconds, success=restore.complete);
             }
         }
         Ok(round)

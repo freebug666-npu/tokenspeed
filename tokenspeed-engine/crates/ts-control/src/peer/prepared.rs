@@ -94,6 +94,17 @@ pub fn read_spans_registered(
     rank: usize,
     destinations: &[PeerPageView],
 ) -> Result<BTreeMap<String, Spans>, PreparedError> {
+    read_spans_registered_observed(objects, layout, rank, destinations).map(|(spans, _)| spans)
+}
+
+/// Build the same spans and count actual landing bytes by group semantics.
+/// Accounting shares the existing field walk; packed-object padding is excluded.
+pub fn read_spans_registered_observed(
+    objects: &[PreparedObject],
+    layout: &super::registered::Replica,
+    rank: usize,
+    destinations: &[PeerPageView],
+) -> Result<(BTreeMap<String, Spans>, ts_metrics::StorageReadTraffic), PreparedError> {
     let member = layout.members.get(rank).ok_or(PreparedError::Destination)?;
     let endpoint = member.endpoint();
     let mut local = Vec::new();
@@ -111,7 +122,13 @@ pub fn read_spans_registered(
             });
         }
     }
-    let reads = read_spans(objects, &member.geometry, &local)?;
+    let mut traffic = ts_metrics::StorageReadTraffic::default();
+    let reads = build_read_spans(
+        objects,
+        &member.geometry,
+        &local,
+        Some((&layout.contract.group_specs, &mut traffic)),
+    )?;
     for spans in reads.values() {
         for (&address, &bytes) in spans.destinations.iter().zip(&spans.lengths) {
             let end = address
@@ -124,7 +141,7 @@ pub fn read_spans_registered(
             }
         }
     }
-    Ok(reads)
+    Ok((reads, traffic))
 }
 
 /// Every admitted destination's fields, grouped by actual source session.
@@ -136,6 +153,18 @@ pub fn read_spans(
     objects: &[PreparedObject],
     reader: &RankGeometry,
     destinations: &[PeerPageView],
+) -> Result<BTreeMap<String, Spans>, PreparedError> {
+    build_read_spans(objects, reader, destinations, None)
+}
+
+fn build_read_spans(
+    objects: &[PreparedObject],
+    reader: &RankGeometry,
+    destinations: &[PeerPageView],
+    mut traffic: Option<(
+        &[ts_pd::layout::contract::GroupSpec],
+        &mut ts_metrics::StorageReadTraffic,
+    )>,
 ) -> Result<BTreeMap<String, Spans>, PreparedError> {
     let mut sources = HashMap::with_capacity(objects.len());
     for object in objects {
@@ -164,7 +193,8 @@ pub fn read_spans(
             .get(&(group_id, destination.slot))
             .ok_or(PreparedError::Missing(group_id, destination.slot))?;
         if !source.fragments.is_empty() {
-            append_fragment_reads(source, reader, destination, &mut reads)?;
+            let bytes = append_fragment_reads(source, reader, destination, &mut reads)?;
+            record_payload(&mut traffic, group_id, bytes);
             continue;
         }
         let group = pool
@@ -189,6 +219,7 @@ pub fn read_spans(
             }
         }
         let spans = reads.entry(source.session.clone()).or_default();
+        let before_bytes = spans.host_bytes;
         let mut fields = HashSet::new();
         for field in reader
             .device
@@ -231,8 +262,28 @@ pub fn read_spans(
         if fields.is_empty() || fields.len() != offsets.len() {
             return Err(PreparedError::Layout(group_id));
         }
+        record_payload(&mut traffic, group_id, spans.host_bytes - before_bytes);
     }
     Ok(reads)
+}
+
+fn record_payload(
+    traffic: &mut Option<(
+        &[ts_pd::layout::contract::GroupSpec],
+        &mut ts_metrics::StorageReadTraffic,
+    )>,
+    group: u32,
+    bytes: u64,
+) {
+    if let Some((specs, counts)) = traffic {
+        let kind = specs.get(group as usize).map(|s| s.attn_kind.as_str());
+        let target = match kind {
+            Some("full_history") => &mut counts.full_kv_bytes,
+            Some("state") => &mut counts.state_bytes,
+            _ => &mut counts.other_bytes,
+        };
+        *target = target.saturating_add(bytes);
+    }
 }
 
 /// Validate complete, nonoverlapping field coverage before exposing any read.
@@ -241,7 +292,7 @@ fn append_fragment_reads(
     reader: &RankGeometry,
     destination: &PeerPageView,
     reads: &mut BTreeMap<String, Spans>,
-) -> Result<(), PreparedError> {
+) -> Result<u64, PreparedError> {
     let invalid = || PreparedError::Layout(destination.group_id);
     if source.session.is_empty()
         || source.address == 0
@@ -319,6 +370,7 @@ fn append_fragment_reads(
         }
     }
     let out = reads.entry(source.session.clone()).or_default();
+    let payload_bytes = spans.host_bytes;
     out.sources.extend(spans.sources);
     out.destinations.extend(spans.destinations);
     out.lengths.extend(spans.lengths);
@@ -326,7 +378,7 @@ fn append_fragment_reads(
         .host_bytes
         .checked_add(spans.host_bytes)
         .ok_or_else(invalid)?;
-    Ok(())
+    Ok(payload_bytes)
 }
 
 #[cfg(test)]
@@ -413,6 +465,77 @@ mod tests {
         }
         assert_eq!(arena.read_bytes(4096 + 64, 64), vec![173; 64]);
         assert_eq!(reads.values().map(Spans::total_bytes).sum::<u64>(), 96);
+    }
+
+    #[test]
+    fn payload_observation_counts_only_landed_fields_for_each_semantics() {
+        use ts_pd::layout::contract::GroupSpec;
+        for kind in ["full_history", "state", "sliding_window"] {
+            for fragments in [false, true] {
+                let specs = vec![GroupSpec {
+                    group_id: "cache".into(),
+                    attn_kind: kind.into(),
+                    rows_per_page: Some(16),
+                    entry_stride_tokens: Some(1),
+                    sliding_window_tokens: None,
+                    sink_tokens: 0,
+                    replayable: false,
+                    transfer_policy: None,
+                    shard_count: 1,
+                    checkpoint_granularity: None,
+                }];
+                let mut objects = vec![object(0), object(4), object(5)];
+                if fragments {
+                    for object in &mut objects {
+                        object.fragments = vec![
+                            StoredFragment {
+                                field: "k".into(),
+                                source_offset: 0,
+                                target_offset: 0,
+                                source_stride: 8,
+                                target_stride: 8,
+                                bytes: 8,
+                                rows: 2,
+                            },
+                            StoredFragment {
+                                field: "v".into(),
+                                source_offset: 32,
+                                target_offset: 0,
+                                source_stride: 8,
+                                target_stride: 8,
+                                bytes: 8,
+                                rows: 4,
+                            },
+                        ];
+                    }
+                }
+                let destinations = [page(4, 2), page(5, 7)];
+                let baseline = read_spans(&objects, &reader(), &destinations).unwrap();
+                let mut counts = ts_metrics::StorageReadTraffic::default();
+                let observed = build_read_spans(
+                    &objects,
+                    &reader(),
+                    &destinations,
+                    Some((&specs, &mut counts)),
+                )
+                .unwrap();
+                assert_eq!(baseline, observed);
+                assert_eq!(
+                    counts.full_kv_bytes,
+                    if kind == "full_history" { 96 } else { 0 }
+                );
+                assert_eq!(counts.state_bytes, if kind == "state" { 96 } else { 0 });
+                assert_eq!(
+                    counts.other_bytes,
+                    if kind == "sliding_window" { 96 } else { 0 }
+                );
+                // Object zero is already local and padding is not transferred.
+                assert_eq!(
+                    counts.full_kv_bytes + counts.state_bytes + counts.other_bytes,
+                    96
+                );
+            }
+        }
     }
 
     #[test]

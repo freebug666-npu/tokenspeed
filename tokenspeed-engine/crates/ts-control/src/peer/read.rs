@@ -389,15 +389,23 @@ impl Reads {
                             Err(_) => return,
                         };
                         let started = std::time::Instant::now();
+                        let storage = observation
+                            .as_ref()
+                            .is_some_and(ts_metrics::QueuedPeerRead::is_storage);
                         let host_bytes =
                             job.sources.iter().map(|(_, spans)| spans.host_bytes).sum();
                         let disk_bytes = job.push.as_ref().map_or(0, PushJob::bytes);
-                        let read = || {
+                        let mut transport = Duration::ZERO;
+                        let mut read = || {
                             for (session, spans) in &job.sources {
                                 if spans.is_empty() {
                                     continue;
                                 }
+                                let began = storage.then(Instant::now);
                                 let outcome = reader.read_outcome(session, spans);
+                                if let Some(began) = began {
+                                    transport += began.elapsed();
+                                }
                                 if !outcome.succeeded() {
                                     return outcome;
                                 }
@@ -426,9 +434,11 @@ impl Reads {
                             read()
                         };
                         if let Some(observation) = observation {
-                            observation.finish(
+                            observation.finish_for(
+                                &job.request_id,
                                 started,
                                 started.elapsed(),
+                                transport,
                                 host_bytes,
                                 disk_bytes,
                                 outcome.succeeded(),

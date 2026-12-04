@@ -3696,6 +3696,27 @@ noncontiguous offsets, without repeatedly hashing unchanged candidate values.
 Native recovery matching reuses the group keys already prepared by its local
 prefix probe; it still checks live cache availability and the current byte budget.
 
+Direct restore observability distinguishes a reusable prefix from bytes moved.
+`l3_restored_tokens` remains the successful additional logical prefix, once per
+request; recovering a State checkpoint can unlock Full KV already held locally.
+`l3_read_payload_bytes` counts only successful physical reads, by `full_kv`,
+`state` (including convolution), or `other` semantics. Counts share the existing
+field/fragment walk and exclude packed padding, local pages and unowned KVP rows.
+All reader ranks contribute bytes, while a logical token is never summed over
+TP/KVP ranks. There are no extra keys, queries or device synchronizations.
+
+Source preparation, read-plan construction, worker queueing and Transfer Engine
+READ service have separate timers. READ service wraps the existing blocking
+submission-to-retirement call: it includes transport submission and polling,
+not only link time, and excludes SSD staging and queueing. Rank service samples
+are not additive logical latency. `l3_restore` retains its existing L3-branch
+duration; `l3_restore_ready` includes the slower contributing Peer branch through
+terminal agreement. One reader-owner phase summary and per-rank read summaries
+carry request/lease IDs, token bounds and payload counts. The read-agreement
+phase contains device-fence waits, plan work, queueing, READs and rank agreement;
+these nested timers must not be added to it. Detailed per-object logs stay at
+debug level; normal operation emits no per-page observations.
+
 For a diagnostic replay, setting `TOKENSPEED_PREFIX_CACHE_DIAGNOSTICS` emits
 one `PrefixCacheDiagnostic` line per successful first admission. The snapshot
 is taken before admission can evict blocks and includes the request ID, actual

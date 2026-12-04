@@ -981,3 +981,73 @@ fn physical_release_samples_distinguish_slots_parents_groups_and_tiers() {
     assert!(!text.contains("group=\"1\",model_name=\"m\",tier=\"device\",unit=\"parents\""));
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn storage_read_payload_and_transport_exclude_failed_and_hot_reads() {
+    use std::{sync::Arc, time::Instant};
+    use ts_metrics::{PeerMetrics, StorageReadTraffic};
+    let directory = scratch_dir("storage-read-payload");
+    let exporter = Exporter::new(&MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let metrics = Arc::new(PeerMetrics::new(
+        &exporter,
+        &EngineLabels {
+            model_name: "m".into(),
+            app_key: String::new(),
+            dp_rank: 0,
+        },
+    ));
+    for (holder, ok) in [("l3@reader", true), ("l3@reader", false), ("hot", true)] {
+        let read = metrics
+            .queue_read(holder.into(), 2, 96)
+            .with_storage_traffic(StorageReadTraffic {
+                full_kv_bytes: 64,
+                state_bytes: 32,
+                other_bytes: 0,
+            });
+        read.finish_for(
+            "lease",
+            Instant::now(),
+            Duration::from_millis(100),
+            Duration::from_millis(50),
+            96,
+            0,
+            ok,
+        );
+    }
+    // A State-only recovery has no Full-KV payload, regardless of its prefix length.
+    let state = metrics
+        .queue_read("l3@reader".into(), 3, 32)
+        .with_storage_traffic(StorageReadTraffic {
+            full_kv_bytes: 0,
+            state_bytes: 32,
+            other_bytes: 0,
+        });
+    state.finish_for(
+        "state-only",
+        Instant::now(),
+        Duration::from_millis(100),
+        Duration::from_millis(20),
+        32,
+        0,
+        true,
+    );
+    let Some(text) = render(&directory) else {
+        return;
+    };
+    for (kind, bytes) in [("full_kv", 64), ("state", 64)] {
+        assert!(text.contains(&format!("tokenspeed:l3_read_payload_bytes_total{{app_key=\"\",dp_rank=\"0\",kind=\"{kind}\",model_name=\"m\"}} {bytes}.0")), "{text}");
+    }
+    assert!(!text.contains("kind=\"other\""));
+    assert!(text.contains("holder=\"l3@reader\",member=\"2\",model_name=\"m\",outcome=\"ok\",stage=\"read\"} 0.05"), "{text}");
+    assert!(
+        text.contains(
+            "holder=\"hot\",member=\"2\",model_name=\"m\",outcome=\"ok\",stage=\"read\"} 0.1"
+        ),
+        "{text}"
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
