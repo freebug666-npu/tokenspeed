@@ -1339,19 +1339,19 @@ impl LookupContext {
         // Namespace, ownership and page ordinal are constant across content
         // hashes. Format that suffix once for each actual layout/ordinal,
         // instead of repeating integer formatting for every candidate page.
-        let mut offsets = HashMap::<u32, HashSet<i32>>::new();
-        for object in &metadata.objects {
-            offsets
-                .entry(object.key.group_id)
-                .or_default()
-                .insert(object.key.page_offset);
-        }
+        let offsets = page_offsets_by_group(
+            group_count,
+            metadata
+                .objects
+                .iter()
+                .map(|object| (object.key.group_id, object.key.page_offset)),
+        );
         let mut suffix_names = Vec::<Arc<str>>::new();
         let mut suffix_ids = HashMap::new();
         for source in &mut sources {
             for (&group, templates) in &mut source.groups {
                 for template in templates {
-                    template.suffixes = offsets[&group]
+                    template.suffixes = offsets[group as usize]
                         .iter()
                         .map(|&offset| {
                             let text: Arc<str> = format!(
@@ -2413,6 +2413,24 @@ impl<R: ReadingSource> Drop for ReadingPrefix<R> {
     }
 }
 
+// Group IDs are the scheduler's dense layout indices. Keep every distinct
+// offset, but avoid hashing identical offsets repeated across candidate rows.
+fn page_offsets_by_group(
+    group_count: usize,
+    objects: impl IntoIterator<Item = (u32, i32)>,
+) -> Vec<HashSet<i32>> {
+    let mut offsets = vec![HashSet::new(); group_count];
+    let mut previous = vec![None; group_count];
+    for (group, offset) in objects {
+        let group = group as usize;
+        if previous[group] != Some(offset) {
+            offsets[group].insert(offset);
+            previous[group] = Some(offset);
+        }
+    }
+    offsets
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2422,6 +2440,34 @@ mod tests {
         read::{Arena, PageReader},
     };
     use ts_scheduler::PeerPageView;
+
+    #[test]
+    fn page_offsets_keep_all_values_across_repeated_and_interleaved_groups() {
+        let objects = [
+            (2, 0),
+            (0, 3),
+            (2, 0),
+            (0, 3),
+            (2, -1),
+            (2, 0),
+            (0, i32::MAX),
+            (2, i32::MIN),
+            (0, 3),
+            (2, i32::MIN),
+        ];
+        for reverse in [false, true] {
+            let mut order = objects.to_vec();
+            if reverse {
+                order.reverse();
+            }
+            let offsets = page_offsets_by_group(4, order);
+            assert_eq!(offsets[0], HashSet::from([3, i32::MAX]));
+            assert!(offsets[1].is_empty());
+            assert_eq!(offsets[2], HashSet::from([0, -1, i32::MIN]));
+            assert!(offsets[3].is_empty());
+        }
+        assert!(page_offsets_by_group(0, []).is_empty());
+    }
 
     #[test]
     fn query_inventory_owns_keys_and_preserves_distinct_landings() {

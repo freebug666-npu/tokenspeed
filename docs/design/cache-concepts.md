@@ -3691,6 +3691,8 @@ missing query records, exhausted preparation credits and backend errors; a
 metadata hit alone does not establish that a restore succeeded.
 Physical inventories reuse the formatted group, rank and page-ordinal suffix
 within each source layout; every candidate keeps its exact existing object key.
+Dense group indices collect page ordinals once per distinct offset, including
+noncontiguous offsets, without repeatedly hashing unchanged candidate values.
 
 For a diagnostic replay, setting `TOKENSPEED_PREFIX_CACHE_DIAGNOSTICS` emits
 one `PrefixCacheDiagnostic` line per successful first admission. The snapshot
