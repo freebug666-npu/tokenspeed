@@ -2524,6 +2524,13 @@ fn storage_inventory_requires_only_the_selected_boundary_state() {
     assert!(scheduler
         .resumable_storage_objects_with_budget(&tokens, &hashes, 128, &hits, &[], 164)
         .is_err());
+    // Prepared names must not preserve an earlier match or its byte budget.
+    for (budget, expected) in [(u64::MAX, 128), (164, 64), (100, 0), (u64::MAX, 128)] {
+        let matched = scheduler
+            .resumable_storage_objects_with_budget(&tokens, &hashes, 128, &hits, &costs, budget)
+            .unwrap();
+        assert_eq!(matched.max_tokens, expected);
+    }
     hits.retain(|key| key.group_id != 0 || key.content_hash != hashes[2]);
     assert_eq!(
         scheduler

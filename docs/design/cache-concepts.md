@@ -3693,6 +3693,8 @@ Physical inventories reuse the formatted group, rank and page-ordinal suffix
 within each source layout; every candidate keeps its exact existing object key.
 Dense group indices collect page ordinals once per distinct offset, including
 noncontiguous offsets, without repeatedly hashing unchanged candidate values.
+Native recovery matching reuses the group keys already prepared by its local
+prefix probe; it still checks live cache availability and the current byte budget.
 
 For a diagnostic replay, setting `TOKENSPEED_PREFIX_CACHE_DIAGNOSTICS` emits
 one `PrefixCacheDiagnostic` line per successful first admission. The snapshot

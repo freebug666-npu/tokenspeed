@@ -306,8 +306,9 @@ StoragePrefixPlan StorageQueries::ResumablePrefixObjects(const PromptPrefix& pro
     local_hashes.reserve(floor / store_.PrefixGranularity());
     for (const auto& hash : prompt.prefix_hashes.first(floor / store_.PrefixGranularity())) local_hashes.emplace(hash);
     const auto local_source = [&](const CacheKey& key) { return local_hashes.contains(key.content_hash); };
-    const auto prepared = prober_.ResolvePreparedPrefixKeys(prompt);
-    const auto& keys = *prepared;
+    // The local probe already prepared this prompt's group keys. Reuse its
+    // immutable names; availability and costs remain live in this invocation.
+    const auto& keys = *local.group_keys;
     const auto contains = [&](const CacheKey& key, CacheTier tier) {
         const auto& index = store_.Groups()[key.group_id].Index();
         if (tier == CacheTier::kDevice) return local_source(key) && index.Contains(store_.DevicePool(), key);
