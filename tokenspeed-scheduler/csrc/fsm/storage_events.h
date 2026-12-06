@@ -32,12 +32,14 @@ struct StartPrefetchEvent : InvalidTransitionHandler<StartPrefetchEvent> {
     using InvalidTransitionHandler<StartPrefetchEvent>::operator();
 
     StartPrefetchEvent(StorageLease lease, std::int64_t deadline_us, std::vector<std::string> hashes,
-                       std::int32_t max_tokens, std::optional<TailPublication> tail)
+                       std::int32_t max_tokens, std::optional<TailPublication> tail,
+                       std::optional<StorageQueryProgress> query_progress)
         : lease_{std::move(lease)},
           deadline_us_{deadline_us},
           hashes_{std::move(hashes)},
           max_tokens_{max_tokens},
-          tail_{std::move(tail)} {}
+          tail_{std::move(tail)},
+          query_progress_{std::move(query_progress)} {}
 
     Prefetching operator()(Submitted&& state) { return start(std::move(state)); }
     Prefetching operator()(Bootstrapping&& state) { return start(std::move(state)); }
@@ -46,14 +48,15 @@ private:
     template <typename State>
     Prefetching start(State&& state) {
         state.admission.storage_prepared = true;
-        return Prefetching{std::move(state),   std::move(lease_), deadline_us_,
-                           std::move(hashes_), max_tokens_,       std::move(tail_)};
+        return Prefetching{std::move(state), std::move(lease_),         deadline_us_, std::move(hashes_), max_tokens_,
+                           std::move(tail_), std::move(query_progress_)};
     }
     StorageLease lease_;
     std::int64_t deadline_us_;
     std::vector<std::string> hashes_;
     std::int32_t max_tokens_;
     std::optional<TailPublication> tail_;
+    std::optional<StorageQueryProgress> query_progress_;
 };
 
 // Ends the L3 wait. With a deadline the completed GET's lease moves to the

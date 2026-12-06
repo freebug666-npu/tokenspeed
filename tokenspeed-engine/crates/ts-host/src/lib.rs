@@ -118,6 +118,8 @@ enum HostError {
     KvEvents(#[from] ts_control::kv_events::KvEventsError),
     #[error("the L3 store: {0}")]
     Storage(#[from] ts_mooncake::Error),
+    #[error("the L3 backend: {0}")]
+    StorageBackend(#[from] ts_l3::StoreError),
     #[error("the Disk tier: {0}")]
     Disk(#[from] ts_control::disk::DiskError),
     #[error(transparent)]
@@ -877,12 +879,21 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
 
     // Install before startup requests or client admissions. Scheduler RAII
     // retains this context through the last slot release, including teardown.
+    let l3_stage_metrics = exporter
+        .as_ref()
+        .filter(|_| config.metrics.l3)
+        .map(|exporter| {
+            Arc::new(ts_metrics::L3StageMetrics::new(
+                exporter,
+                &config.metrics.storage_labels(),
+            ))
+        });
     let cache_events = args
         .cache_events
         .clone()
         .zip(cache_writer)
         .map(|(settings, writer)| {
-            cache_events::CacheEvents::install(
+            let events = cache_events::CacheEvents::install(
                 settings,
                 &config.metrics.engine_role,
                 config.metrics.labels.dp_rank,
@@ -890,7 +901,11 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
                 writer,
                 &mut scheduler,
             )
-            .map_err(HostError::Interpreter)
+            .map_err(HostError::Interpreter)?;
+            if let Some(metrics) = &l3_stage_metrics {
+                events.observe_with(metrics.clone());
+            }
+            Ok::<_, HostError>(events)
         })
         .transpose()?;
     if let (Some(l3), Some(peer)) = (&config.l3, &mut peer_sharing) {
@@ -1034,6 +1049,9 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
     );
     // The L3 tier's executor connects its store before serving starts.
     let l3 = config.l3.as_ref().map(ts_l3::Settings::start).transpose()?;
+    if let (Some(executor), Some(metrics)) = (&l3, &l3_stage_metrics) {
+        executor.observe_with(metrics.clone());
+    }
     // The Disk tier's file is allocated before serving starts.
     let disk_metrics = config.metrics.disk_metrics(exporter.as_ref());
     let disk = config

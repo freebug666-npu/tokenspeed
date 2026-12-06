@@ -760,6 +760,7 @@ def test_copy_batch_timing_is_shared_and_reports_unsupported_device():
         device_module=Device(),
         stream=Stream(),
     )
+    sample.submitted()
     batch = sample.complete(
         ObservationBatch(
             observation("first").records + observation("second").records, 2
@@ -771,6 +772,7 @@ def test_copy_batch_timing_is_shared_and_reports_unsupported_device():
     assert second.h2d_batch_timing is None
     timing = first.h2d_batch_timing
     assert timing.status == "unsupported" and timing.elapsed_ms is None
+    assert timing.cpu_ack_ms >= timing.cpu_submit_ms >= 0
     assert timing.bytes == 32 and timing.rows_by_group == (2,)
     assert timing.group_ids == ("state",) and timing.backend == "dma"
     assert sample.complete(ObservationBatch((), 1)).dropped == 2

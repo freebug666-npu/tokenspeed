@@ -146,8 +146,8 @@ void Scheduler::prepareDisk(Request& request) {
                   started.lease.OperationId(), local, max_tokens);
     const auto deadline =
         storage_now_us_ + std::min(limits.wait_timeout_us, std::numeric_limits<std::int64_t>::max() - storage_now_us_);
-    request.Apply(
-        fsm::StartPrefetchEvent{std::move(started.lease), deadline, std::move(hashes), max_tokens, std::move(tail)});
+    request.Apply(fsm::StartPrefetchEvent{std::move(started.lease), deadline, std::move(hashes), max_tokens,
+                                          std::move(tail), std::nullopt});
 }
 
 }  // namespace tokenspeed

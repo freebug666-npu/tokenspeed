@@ -58,6 +58,12 @@ every rank stops after the same round; a frontend that is gone (its input
 socket closed, which does not reconnect) stops the engine the same way. One
 rank is the same path with groups of one.
 
+Attention-DP's existing batch-count collective also shares whether a current
+L3 metadata query is pending, including completed queries not yet reported.
+Sibling frontends then poll without their idle ingress wait, so a multi-batch
+lookup is not delayed by otherwise idle DP ranks. Payload I/O, cancelled queries
+and retained old-generation work do not keep sibling frontends polling.
+
 The launcher (`entrypoints/engine.py`) starts the ranks through
 `start_rust_host`, whatever the deployment: `ts serve` (SMG's gateway on its
 direct ZMQ lane, which binds the frontend sockets) and `ts serve --headless`

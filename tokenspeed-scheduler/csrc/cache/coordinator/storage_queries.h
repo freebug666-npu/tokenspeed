@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -58,7 +59,28 @@ struct StorageQuery {
     // Tokens each key covers, parallel to `keys`; the scheduler counts a
     // found key's tokens as an L3 hit.
     std::vector<std::int32_t> key_tokens;
+    // Full blocks' exclusive ends; for other keys, their first candidate
+    // boundary. Request-local query planning, not persistent metadata.
+    std::vector<std::int32_t> key_boundaries;
     std::int32_t max_tokens{0};
+};
+
+// Request-local observations, never Master metadata or published cache hits.
+// The Prefetching state owns these together with its one outstanding lease.
+struct StorageQueryProgress {
+    enum class Result : std::uint8_t { Unknown, Hit, Miss };
+    explicit StorageQueryProgress(StorageQuery query);
+    void Complete(std::span<const CacheKey> hits);
+    std::vector<CacheKey> Hits() const;
+
+    StorageQuery inventory;
+    std::unordered_map<CacheKey, std::size_t, CacheKeyHash> by_key;
+    std::vector<Result> results;
+    std::vector<std::size_t> pending;
+};
+struct StorageQueryBatch {
+    StorageQuery query;
+    std::vector<std::size_t> positions;
 };
 
 // An immutable storage object and its logical destination in a prefix. Slots
@@ -96,6 +118,11 @@ public:
     // needs that the Host lacks, while they fit in max_keys. max_tokens is the
     // longest boundary the returned keys complete (the local hit when none).
     StorageQuery MissingStorageKeys(const PromptPrefix& prompt, std::size_t max_keys) const;
+    // Probe each group's first required Full block before larger batches.
+    // Re-match after every result so a history gap removes later work, while
+    // State/window misses can still select an earlier legal checkpoint.
+    StorageQueryBatch NextQueryBatch(const PromptPrefix& prompt, StorageQueryProgress& progress,
+                                     std::size_t max_keys) const;
     // All immutable objects needed at exactly this boundary, including objects
     // already in Device/Host. max_tokens is 0 for an illegal boundary and -1
     // when the bounded key budget cannot describe the complete dependency.
@@ -133,6 +160,9 @@ public:
     PrefixProber::PrefixListing ListWithDisk(const PromptPrefix& prompt, std::span<const CacheKey> disk_hits) const;
 
 private:
+    std::optional<StorageQueryProgress> EarlierQueryWindow(const PromptPrefix& prompt,
+                                                           const StorageQueryProgress& progress,
+                                                           std::size_t max_keys) const;
     StoragePrefixPlan PrefixQueryObjects(const PromptPrefix& prompt, std::span<const ContentHash> hashes,
                                          std::int32_t floor) const;
     std::vector<StoragePrefixCheckpoint> CheckpointQueryIndices(const PromptPrefix& prompt,

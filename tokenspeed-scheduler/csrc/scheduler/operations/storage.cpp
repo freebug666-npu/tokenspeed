@@ -302,17 +302,35 @@ void Scheduler::prepareStorage(Request& request) {
         }
         if (!storage_transfers_->Completed(operation) || !storage_allowed_) return;
         const auto hits = storage_transfers_->RecordQueryHits(operation);
-        // The finished query retires before the GET starts: CanStart counts
-        // its ticket.
+        _assert(state->query_progress.has_value(), "An L3 query owns its observations");
+        auto& progress = *state->query_progress;
+        progress.Complete(hits);
+        // Retire the previous batch before spending its operation credit.
         state->lease.reset();
         prompt.prepared_keys = probe.group_keys;
-        state->lease = storage_transfers_->StartRead(prompt, hits);
+        auto batch = coordinator_.Storage().NextQueryBatch(prompt, progress, limits.max_keys_per_operation);
+        if (!batch.query.keys.empty()) {
+            const auto count = batch.query.keys.size();
+            state->lease =
+                storage_transfers_->StartQuery(std::move(batch.query.keys), std::move(batch.query.key_tokens));
+            if (state->lease) {
+                progress.pending = std::move(batch.positions);
+                spdlog::debug("[L3] rid={} op_id={} keys={} candidate_tokens={} next query batch", request.Id(),
+                              state->lease.OperationId(), count, batch.query.max_tokens);
+            } else {
+                releaseStorage(request);
+            }
+            return;
+        }
+        const auto confirmed = progress.Hits();
+        state->query_progress.reset();
+        state->lease = storage_transfers_->StartRead(prompt, confirmed);
         if (state->lease) {
             spdlog::debug("[L3] rid={} op_id={} query_op_id={} hit_keys={} prefetch read enqueued", request.Id(),
-                          state->lease.OperationId(), operation, hits.size());
+                          state->lease.OperationId(), operation, confirmed.size());
         } else {
             spdlog::debug("[L3] rid={} query_op_id={} hit_keys={} prefetch read skipped", request.Id(), operation,
-                          hits.size());
+                          confirmed.size());
             releaseStorage(request);
         }
         return;
@@ -366,29 +384,29 @@ void Scheduler::prepareStorage(Request& request) {
     query_prompt.prepared_keys = probe.group_keys;
     auto query = coordinator_.Storage().MissingStorageKeys(query_prompt, limits.max_keys_per_operation);
     setBound(query.max_tokens);
-    auto keys = std::move(query.keys);
-    auto key_tokens = std::move(query.key_tokens);
-    if (bound - local < limits.min_prefetch_tokens || keys.empty()) return;
-    _assert(key_tokens.size() == keys.size(), "Each storage query key needs a token span");
+    if (bound - local < limits.min_prefetch_tokens || query.keys.empty()) return;
+    StorageQueryProgress progress{std::move(query)};
     // A known failed immutable object remains unavailable for this attempt.
-    std::size_t kept = 0;
-    for (std::size_t i = 0; i < keys.size(); ++i) {
-        if (storage_transfers_->IsNegative(keys[i])) continue;
-        keys[kept] = keys[i];
-        key_tokens[kept] = key_tokens[i];
-        ++kept;
-    }
-    keys.resize(kept);
-    key_tokens.resize(kept);
-    StorageLease query_lease = storage_transfers_->StartQuery(std::move(keys), std::move(key_tokens));
+    for (std::size_t i = 0; i < progress.inventory.keys.size(); ++i)
+        if (storage_transfers_->IsNegative(progress.inventory.keys[i]))
+            progress.results[i] = StorageQueryProgress::Result::Miss;
+    query_prompt = prompt();
+    query_prompt.prepared_keys = probe.group_keys;
+    auto batch = coordinator_.Storage().NextQueryBatch(query_prompt, progress, limits.max_keys_per_operation);
+    const auto count = batch.query.keys.size();
+    if (count == 0) return;
+    StorageLease query_lease =
+        storage_transfers_->StartQuery(std::move(batch.query.keys), std::move(batch.query.key_tokens));
     if (!query_lease) {
-        spdlog::debug("[L3] rid={} prefetch query skipped: no ticket, eligible_keys={}", request.Id(), kept);
+        spdlog::debug("[L3] rid={} prefetch query skipped: no ticket, eligible_keys={}", request.Id(), count);
         return;
     }
     spdlog::debug("[L3] rid={} op_id={} local_tokens={} bound_tokens={} keys={} prefetch query enqueued", request.Id(),
-                  query_lease.OperationId(), local, bound, kept);
+                  query_lease.OperationId(), local, bound, count);
     const auto deadline =
         storage_now_us_ + std::min(limits.wait_timeout_us, std::numeric_limits<std::int64_t>::max() - storage_now_us_);
-    request.Apply(fsm::StartPrefetchEvent{std::move(query_lease), deadline, std::move(hashes), bound, std::move(tail)});
+    progress.pending = std::move(batch.positions);
+    request.Apply(fsm::StartPrefetchEvent{std::move(query_lease), deadline, std::move(hashes), bound, std::move(tail),
+                                          std::move(progress)});
 }
 }  // namespace tokenspeed

@@ -27,6 +27,7 @@
 #include <variant>
 #include <vector>
 
+#include "cache/coordinator/storage_queries.h"
 #include "cache/tier/storage_lease.h"
 #include "fsm/forward_states.h"
 #include "fsm/pd_states.h"
@@ -47,6 +48,7 @@ struct Prefetching {
     std::vector<std::string> hashes;
     std::int32_t max_tokens;
     std::optional<TailPublication> tail;
+    std::optional<StorageQueryProgress> query_progress;
 
     AdmissionResources& Admission() {
         return std::visit([](auto& state) -> AdmissionResources& { return state.admission; }, continuation);

@@ -38,6 +38,50 @@ use ts_metrics::{
     L3SchedulerStats, MetricEvent, MetricsConfig,
 };
 
+#[test]
+fn host_l3_timings_keep_counts_and_separate_device_from_cpu_ack() {
+    let directory = scratch_dir("l3-host-stages");
+    let exporter = Exporter::new(&MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let metrics = ts_metrics::L3StageMetrics::new(
+        &exporter,
+        &L3Labels {
+            model_name: "m".into(),
+            app_key: "a".into(),
+            dp_rank: 0,
+            tp_rank: 0,
+            engine_role: "null".into(),
+        },
+    );
+    metrics.observe("get", "native_io", "ok", 0.015);
+    metrics.observe("get", "native_io", "ok", 0.025);
+    metrics.observe("get", "native_io", "ok", f64::NAN);
+    metrics.observe("copy", "copy_device", "ok", 0.002);
+    metrics.observe("copy", "copy_ack", "ok", 0.02);
+    let Some(text) = render(&directory) else {
+        return;
+    };
+    for (metric, stage, expected) in [
+        ("count", "native_io", 2.0),
+        ("sum", "native_io", 0.04),
+        ("sum", "copy_device", 0.002),
+        ("sum", "copy_ack", 0.02),
+    ] {
+        let line = text
+            .lines()
+            .find(|line| {
+                line.starts_with(&format!("tokenspeed:l3_host_stage_seconds_{metric}{{"))
+                    && line.contains(&format!("stage=\"{stage}\""))
+            })
+            .unwrap();
+        let value: f64 = line.rsplit_once(' ').unwrap().1.parse().unwrap();
+        assert!((value - expected).abs() < 1e-10, "{line}");
+    }
+}
+
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
 }

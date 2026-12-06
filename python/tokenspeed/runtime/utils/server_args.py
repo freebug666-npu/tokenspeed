@@ -4287,7 +4287,7 @@ class ServerArgs:
         parser.add_argument(
             "--kvstore-storage-backend",
             type=str,
-            choices=["mooncake", "memory"],
+            choices=["mooncake", "memory", "hf3fs"],
             default=ServerArgs.kvstore_storage_backend,
             help="L3 store under compact Host (flat) KV. "
             "'mooncake' is Mooncake Store (SGLang/vLLM HiCache equivalent). "

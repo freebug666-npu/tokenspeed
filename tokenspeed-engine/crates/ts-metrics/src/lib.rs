@@ -38,8 +38,10 @@ pub use peer::{PeerMetrics, QueuedPeerRead, StorageReadTraffic};
 mod encoder;
 pub use encoder::{EncoderMetrics, EncoderTransferMetrics};
 
+mod l3_stages;
 mod prom;
 mod relay;
+pub use l3_stages::L3StageMetrics;
 
 use std::{
     collections::HashMap,

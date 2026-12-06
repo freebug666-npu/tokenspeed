@@ -31,7 +31,7 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::{Arc, Condvar, Mutex, MutexGuard},
+    sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock},
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -235,6 +235,7 @@ struct JobState {
     started_at: Option<f64>,
     cancelled: bool,
     completed: bool,
+    completed_at: Option<f64>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -399,6 +400,7 @@ impl Namespace {
 }
 
 struct Shared {
+    metrics: OnceLock<Arc<ts_metrics::L3StageMetrics>>,
     store: Box<dyn Store>,
     host: HostBuffer,
     layout: HostLayout,
@@ -460,6 +462,7 @@ impl Shared {
             return;
         };
         job_state.completed = true;
+        job_state.completed_at = Some(now);
         let job = Arc::clone(&job_state.job);
         let queued_until_now = job_state
             .started_at
@@ -547,6 +550,7 @@ impl Shared {
                 started_at: None,
                 cancelled: false,
                 completed: false,
+                completed_at: None,
             },
         );
         let queue = &state.queues[kind.index()];
@@ -684,10 +688,18 @@ impl Shared {
                 self.lock().counters[job.kind.index()].backend_calls += 1;
                 let started = (self.clock)();
                 let called = match job.kind {
-                    Kind::Query => self.store.batch_exists(&local_keys).map(|flags| IoResult {
-                        object_failures: vec![false; flags.len()],
-                        success: flags,
-                        retired: true,
+                    Kind::Query => self.store.batch_exists(&local_keys).map(|flags| {
+                        tracing::debug!(
+                            op_id = job.op_id,
+                            keys = flags.len(),
+                            hit_keys = flags.iter().filter(|&&hit| hit).count(),
+                            "L3 query batch completed"
+                        );
+                        IoResult {
+                            object_failures: vec![false; flags.len()],
+                            success: flags,
+                            retired: true,
+                        }
                     }),
                     Kind::Get => self
                         .store
@@ -800,6 +812,7 @@ impl Executor {
         let prefix = namespace.prefix(weight_version);
         let workers = config.query_workers + config.read_workers + config.write_workers;
         let shared = Arc::new(Shared {
+            metrics: OnceLock::new(),
             store,
             host,
             layout,
@@ -847,6 +860,12 @@ impl Executor {
     /// The limits and workers it started with.
     pub fn config(&self) -> ExecutorConfig {
         self.shared.config
+    }
+
+    /// Enable the existing optional metrics outputs before any submission.
+    pub fn observe_with(&self, metrics: Arc<ts_metrics::L3StageMetrics>) {
+        self.shared.store.observe_with(metrics.clone());
+        let _ = self.shared.metrics.set(metrics);
     }
 
     /// Layout discovery uses bounded metadata I/O outside the scheduling thread.
@@ -955,10 +974,16 @@ impl Executor {
     pub fn poll(&self) -> StoragePoll {
         let mut state = self.shared.lock();
         let completions: Vec<StorageCompletion> = state.results.drain(..).collect();
-        for completion in &completions {
-            state.jobs.remove(&completion.op_id);
-        }
         let now = (self.shared.clock)();
+        for completion in &completions {
+            if let Some(job) = state.jobs.remove(&completion.op_id) {
+                if let (Some(metrics), Some(finished)) =
+                    (self.shared.metrics.get(), job.completed_at)
+                {
+                    metrics.observe(job.job.kind.name(), "completion_poll", "ok", now - finished);
+                }
+            }
+        }
         let mut pressure = StoragePressure::default();
         let mut oldest = now;
         for job_state in state
@@ -978,6 +1003,16 @@ impl Executor {
             completions,
             pressure,
         }
+    }
+
+    /// Keep sibling DP frontends polling during a multi-batch metadata lookup.
+    /// Completed queries remain relevant until their next report is polled;
+    /// cancelled, old-generation and payload jobs do not prevent idle waits.
+    pub fn has_pending_queries(&self) -> bool {
+        let state = self.shared.lock();
+        state.jobs.values().any(|job| {
+            job.job.kind == Kind::Query && job.job.epoch == state.epoch && !job.cancelled
+        })
     }
 
     /// Nothing in flight, and no unproven retirement.
@@ -1655,6 +1690,22 @@ mod tests {
         assert_eq!(health.snapshot().0, "half_open");
         health.success(probe);
         assert_eq!(health.snapshot().0, "healthy");
+    }
+
+    #[test]
+    fn query_progress_lasts_until_polled_but_payload_jobs_do_not_prevent_idle_waits() {
+        let harness = Harness::new(TestStore::new(), CONFIG);
+        assert!(!harness.executor().has_pending_queries());
+        harness
+            .executor()
+            .submit(&[query(1, &["missing"])])
+            .unwrap();
+        assert!(harness.executor().has_pending_queries());
+        harness.wait(1);
+        assert!(!harness.executor().has_pending_queries());
+        harness.executor().submit(&[put(2, "payload", 1)]).unwrap();
+        assert!(!harness.executor().has_pending_queries());
+        harness.wait(1);
     }
 
     #[test]

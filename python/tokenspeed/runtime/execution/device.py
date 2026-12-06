@@ -2232,6 +2232,7 @@ def build_device_side(
         from tokenspeed.runtime.cache.host_storage import HostCacheResources
 
         assert host_cache_executor.block_owners is not None
+        group_kinds = {spec.group_id: spec.attn_kind for spec in contract.group_specs}
         host_cache = HostCacheResources(
             storage=host_cache_executor.host_storage,
             ownership=host_cache_executor.block_owners,
@@ -2240,6 +2241,10 @@ def build_device_side(
             attention_backend_name=attention.attention_backend_name,
             draft_attention_backend_name=attention.draft_attention_backend_name,
             checkpoint_granularities=checkpoint_granularities,
+            group_kinds=tuple(
+                group_kinds[group.group_id]
+                for group in host_cache_executor.layout.groups
+            ),
         )
 
     peer_geometry = None

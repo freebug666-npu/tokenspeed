@@ -72,11 +72,19 @@ pub struct IoResult {
 #[error("{0}")]
 pub struct StoreError(pub String);
 
+impl From<ts_mooncake::Error> for StoreError {
+    fn from(error: ts_mooncake::Error) -> Self {
+        Self(error.to_string())
+    }
+}
+
 /// Fixed frame bound for small persistent layout descriptions.
 pub const MAX_METADATA_BYTES: usize = 512 << 10;
 
 /// A byte store for packed Host cache blocks, called concurrently by workers.
 pub trait Store: Send + Sync {
+    /// Attach the engine's optional per-call exporter before submitting jobs.
+    fn observe_with(&self, _metrics: Arc<ts_metrics::L3StageMetrics>) {}
     /// Bounded immutable layout records, not a per-prefix cache inventory.
     fn metadata_get(&self, _key: &str) -> Result<Option<Vec<u8>>, StoreError> {
         Err(StoreError("layout metadata is unsupported".into()))
@@ -123,6 +131,9 @@ pub trait Store: Send + Sync {
 }
 
 impl<S: Store + ?Sized> Store for Arc<S> {
+    fn observe_with(&self, metrics: Arc<ts_metrics::L3StageMetrics>) {
+        (**self).observe_with(metrics)
+    }
     fn metadata_get(&self, key: &str) -> Result<Option<Vec<u8>>, StoreError> {
         (**self).metadata_get(key)
     }

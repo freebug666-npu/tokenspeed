@@ -39,6 +39,13 @@ pub enum StoreSettings {
     /// The process's in-memory store (`--kvstore-storage-backend memory`),
     /// shared by its executors.
     Memory,
+    /// 3FS packed objects, with native USRBIO for payloads.
+    Hf3fs {
+        /// Dedicated cache directory on a complete 3FS mount.
+        directory: PathBuf,
+        /// Native ring, segment and optional index settings.
+        config: crate::hf3fs_usrbio::UsrBioConfig,
+    },
     /// The Mooncake store, through `library`.
     Mooncake {
         /// `libmooncake_store.so`.
@@ -77,15 +84,18 @@ impl Settings {
                 registration_max_bytes,
                 ..
             } => *registration_max_bytes,
-            StoreSettings::Memory => None,
+            StoreSettings::Memory | StoreSettings::Hf3fs { .. } => None,
         };
         crate::mooncake::registration_regions(self.host, self.layout.lcm_block_bytes, maximum)
     }
 
     /// Connect the store and start the workers.
-    pub fn start(&self) -> Result<Executor, ts_mooncake::Error> {
+    pub fn start(&self) -> Result<Executor, crate::StoreError> {
         let store: Box<dyn Store> = match &self.store {
             StoreSettings::Memory => Box::new(process_memory_store()),
+            StoreSettings::Hf3fs { directory, config } => Box::new(
+                crate::hf3fs_usrbio::UsrBioStore::connect(directory, config.clone())?,
+            ),
             StoreSettings::Mooncake {
                 library,
                 setup,
@@ -165,6 +175,25 @@ impl Settings {
         let backend: String = settings.getattr("backend")?.extract()?;
         let store = match backend.as_str() {
             "memory" => StoreSettings::Memory,
+            "hf3fs" => {
+                let config = settings.getattr("hf3fs")?;
+                StoreSettings::Hf3fs {
+                    directory: PathBuf::from(config.getattr("directory")?.extract::<String>()?),
+                    config: crate::hf3fs_usrbio::UsrBioConfig {
+                        library: PathBuf::from(config.getattr("library")?.extract::<String>()?),
+                        entries: config.getattr("entries")?.extract()?,
+                        buffer_bytes: config.getattr("buffer_bytes")?.extract()?,
+                        timeout_ms: config.getattr("timeout_ms")?.extract()?,
+                        segment_bytes: config.getattr("segment_bytes")?.extract()?,
+                        read_rings: config.getattr("read_rings")?.extract()?,
+                        metadata_server_url: config.getattr("metadata_server_url")?.extract()?,
+                        metadata_timeout_ms: config.getattr("metadata_timeout_ms")?.extract()?,
+                        group_kinds: config.getattr("group_kinds")?.extract()?,
+                        seal_idle_ms: config.getattr("seal_idle_ms")?.extract()?,
+                        fd_idle_ms: config.getattr("fd_idle_ms")?.extract()?,
+                    },
+                }
+            }
             "mooncake" => {
                 let mooncake = settings.getattr("mooncake")?;
                 StoreSettings::Mooncake {

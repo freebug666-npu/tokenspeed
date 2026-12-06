@@ -38,9 +38,32 @@
 
 #include "cache/tier/peer.h"
 #include "utils.h"
-#include "cache/tier/peer.h"
 
 namespace tokenspeed {
+
+StorageQueryProgress::StorageQueryProgress(StorageQuery query)
+    : inventory{std::move(query)}, results(inventory.keys.size(), Result::Unknown) {
+    _assert(inventory.key_tokens.size() == inventory.keys.size() &&
+                inventory.key_boundaries.size() == inventory.keys.size(),
+            "Each query key needs its span and candidate boundary");
+    by_key.reserve(inventory.keys.size());
+    for (std::size_t i = 0; i < inventory.keys.size(); ++i) by_key.emplace(inventory.keys[i], i);
+}
+
+void StorageQueryProgress::Complete(std::span<const CacheKey> hits) {
+    const std::unordered_set<CacheKey, CacheKeyHash> present(hits.begin(), hits.end());
+    for (const auto index : pending) {
+        results[index] = present.contains(inventory.keys[index]) ? Result::Hit : Result::Miss;
+    }
+    pending.clear();
+}
+
+std::vector<CacheKey> StorageQueryProgress::Hits() const {
+    std::vector<CacheKey> hits;
+    for (std::size_t i = 0; i < results.size(); ++i)
+        if (results[i] == Result::Hit) hits.push_back(inventory.keys[i]);
+    return hits;
+}
 
 template <typename Visit>
 void StorageQueries::forEachStorageDependency(const PrefixProbe::Tier& probe,
@@ -470,6 +493,7 @@ StorageQuery StorageQueries::MissingStorageKeys(const PromptPrefix& prompt, std:
         _assert(probe.num_common_tokens == candidate.max_tokens, "an optimistic candidate must match completely");
         std::vector<CacheKey> additional;
         std::vector<std::int32_t> additional_tokens;
+        std::vector<std::int32_t> additional_boundaries;
         std::unordered_set<CacheKey, CacheKeyHash> distinct;
         bool fits = true;
         forEachStorageDependency(
@@ -487,15 +511,154 @@ StorageQuery StorageQueries::MissingStorageKeys(const PromptPrefix& prompt, std:
                                        ? store_.PrefixGranularity()
                                        : store_.Geometry()[key.group_id].BlockGranularity();
                 additional_tokens.push_back(std::min(grain, candidate.max_tokens - logical_block * grain));
+                additional_boundaries.push_back(
+                    store_.Groups()[key.group_id].Matcher().IsPrefixClosed()
+                        ? static_cast<std::int32_t>(
+                              std::min<std::int64_t>(candidate.max_tokens, (std::int64_t{logical_block} + 1) * grain))
+                        : candidate.max_tokens);
             });
         if (!fits) continue;
         query.max_tokens = std::max(query.max_tokens, candidate.max_tokens);
         selected.insert(additional.begin(), additional.end());
         query.keys.insert(query.keys.end(), additional.begin(), additional.end());
         query.key_tokens.insert(query.key_tokens.end(), additional_tokens.begin(), additional_tokens.end());
+        query.key_boundaries.insert(query.key_boundaries.end(), additional_boundaries.begin(),
+                                    additional_boundaries.end());
         if (query.keys.size() == max_keys) break;
     }
     return query;
+}
+
+std::optional<StorageQueryProgress> StorageQueries::EarlierQueryWindow(const PromptPrefix& prompt,
+                                                                       const StorageQueryProgress& progress,
+                                                                       std::size_t max_keys) const {
+    auto bound = progress.inventory.max_tokens - 1;
+    auto oldest_state = progress.inventory.max_tokens;
+    bool missing = false, has_state = false;
+    for (std::size_t i = 0; i < progress.inventory.keys.size(); ++i) {
+        const auto& key = progress.inventory.keys[i];
+        if (store_.GroupIsState(key.group_id)) {
+            has_state = true;
+            oldest_state = std::min(oldest_state, progress.inventory.key_boundaries[i]);
+        }
+        if (progress.results[i] != StorageQueryProgress::Result::Miss) continue;
+        missing = true;
+        if (store_.Groups()[key.group_id].Matcher().IsPrefixClosed() && !host_.ContainsHostCachedBlock(key))
+            bound = std::min(bound, progress.inventory.key_boundaries[i] - progress.inventory.key_tokens[i]);
+    }
+    if (has_state) bound = std::min(bound, oldest_state - 1);
+    if (!missing || bound <= 0) return std::nullopt;
+    auto earlier = prompt;
+    earlier.max_tokens = std::min(bound, prompt.max_tokens);
+    earlier.tail.reset();
+    auto query = MissingStorageKeys(earlier, max_keys);
+    if (query.keys.empty() || query.max_tokens >= progress.inventory.max_tokens) return std::nullopt;
+    StorageQueryProgress next{std::move(query)};
+    for (std::size_t i = 0; i < next.inventory.keys.size(); ++i)
+        if (const auto found = progress.by_key.find(next.inventory.keys[i]); found != progress.by_key.end())
+            next.results[i] = progress.results[found->second];
+    return next;
+}
+
+StorageQueryBatch StorageQueries::NextQueryBatch(const PromptPrefix& prompt, StorageQueryProgress& progress,
+                                                 std::size_t max_keys) const {
+    _assert(progress.pending.empty(), "The previous query must retire before another batch is planned");
+    StorageQueryBatch out;
+    if (max_keys == 0) return out;
+    std::unordered_set<CacheKey, CacheKeyHash> possible;
+    for (std::size_t i = 0; i < progress.inventory.keys.size(); ++i) {
+        if (progress.results[i] != StorageQueryProgress::Result::Miss) possible.insert(progress.inventory.keys[i]);
+    }
+    auto bounded = prompt;
+    bounded.max_tokens = std::min(prompt.max_tokens, progress.inventory.max_tokens);
+    if (bounded.max_tokens != prompt.max_tokens) bounded.tail.reset();
+    const auto keys = prober_.ResolvePreparedPrefixKeys(bounded);
+    const auto device = prober_.ProbeTier(bounded, *keys, store_.MatchOrder(), /*claim_partial=*/true);
+    const auto suffix =
+        prober_.ProbeHostSuffix(bounded, *keys, store_.MatchOrder(), device.num_common_tokens, &possible, device);
+    const auto fallback = [&]() {
+        if (auto next = EarlierQueryWindow(prompt, progress, max_keys)) {
+            progress = std::move(*next);
+            return NextQueryBatch(prompt, progress, max_keys);
+        }
+        return out;
+    };
+    out.query.max_tokens = suffix.host.num_common_tokens;
+    if (suffix.host.num_common_tokens <= device.num_common_tokens) return fallback();
+
+    struct History {
+        std::size_t position;
+        std::int64_t end_tokens;
+    };
+    std::vector<History> history;
+    std::vector<std::size_t> other;
+    std::vector<std::size_t> first_history(store_.Groups().size(), std::numeric_limits<std::size_t>::max());
+    forEachStorageDependency(
+        suffix.host, *keys, suffix.device.full_page_tokens, [&](const CacheKey& key, std::int32_t block) {
+            if (host_.ContainsHostCachedBlock(key)) return;
+            const auto found = progress.by_key.find(key);
+            _assert(found != progress.by_key.end(), "An optimistic remote dependency belongs to the query inventory");
+            const auto index = found->second;
+            if (store_.Groups()[key.group_id].Matcher().IsPrefixClosed()) {
+                if (first_history[key.group_id] == std::numeric_limits<std::size_t>::max())
+                    first_history[key.group_id] = index;
+                if (progress.results[index] == StorageQueryProgress::Result::Unknown)
+                    history.push_back(
+                        {index, (std::int64_t{block} + 1) * store_.Geometry()[key.group_id].BlockGranularity()});
+            } else if (progress.results[index] == StorageQueryProgress::Result::Unknown) {
+                other.push_back(index);
+            }
+        });
+    const auto add = [&](std::size_t index) {
+        if (out.positions.size() == max_keys) return;
+        out.positions.push_back(index);
+        out.query.keys.push_back(progress.inventory.keys[index]);
+        out.query.key_tokens.push_back(progress.inventory.key_tokens[index]);
+        out.query.key_boundaries.push_back(progress.inventory.key_boundaries[index]);
+    };
+    // Small cold probe, including every group. Owner agreement is unchanged:
+    // a logical key is present only after all required ranks report success.
+    for (const auto group : store_.MatchOrder()) {
+        const auto index = first_history[group];
+        if (index != std::numeric_limits<std::size_t>::max() &&
+            progress.results[index] == StorageQueryProgress::Result::Unknown)
+            add(index);
+    }
+    if (!out.positions.empty()) return out;
+
+    // After the cold probe, use the caller's bounded batch budget. Extra
+    // scheduler turns can wait behind another DP rank's forward. Confirm the
+    // Full boundary before asking for endpoint State: a missing partial tail
+    // must not trigger speculative queries for older State checkpoints.
+    std::ranges::stable_sort(history, {}, &History::end_tokens);
+    for (const auto& item : history) {
+        if (out.positions.size() == max_keys) break;
+        add(item.position);
+    }
+    if (!out.positions.empty()) return out;
+
+    for (const auto index : other) add(index);
+    // After a State miss, batch lower checkpoints of the failed group. Other
+    // groups are still mandatory in the native match, not inferred present.
+    std::unordered_set<std::uint32_t> missing_state_groups;
+    for (std::size_t i = 0; i < progress.results.size(); ++i)
+        if (progress.results[i] == StorageQueryProgress::Result::Miss &&
+            store_.GroupIsState(progress.inventory.keys[i].group_id))
+            missing_state_groups.insert(progress.inventory.keys[i].group_id);
+    if (!other.empty() && !missing_state_groups.empty()) {
+        const std::unordered_set<std::size_t> required(other.begin(), other.end());
+        for (std::size_t i = 0; i < progress.results.size(); ++i)
+            if (progress.results[i] == StorageQueryProgress::Result::Unknown && !required.contains(i) &&
+                missing_state_groups.contains(progress.inventory.keys[i].group_id) &&
+                progress.inventory.key_boundaries[i] <= suffix.host.num_common_tokens)
+                add(i);
+    }
+    if (out.positions.empty()) {
+        const auto local = prober_.ProbePromptPrefix(bounded);
+        if (suffix.host.num_common_tokens <= std::max(local.device.num_common_tokens, local.host.num_common_tokens))
+            return fallback();
+    }
+    return out;
 }
 
 StorageReservation StorageQueries::ReserveStoragePrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,

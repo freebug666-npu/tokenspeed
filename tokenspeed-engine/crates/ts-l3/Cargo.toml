@@ -18,6 +18,11 @@ name = "ts_l3"
 [dependencies]
 pyo3 = { version = "0.30", optional = true }
 sha2 = "0.10"
+libloading = "0.9"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3", default-features = false, features = ["json"] }
 thiserror.workspace = true
 tracing = "0.1"
 ts-metrics = { package = "tokenspeed-metrics", version = "0.1.0", path = "../ts-metrics" }

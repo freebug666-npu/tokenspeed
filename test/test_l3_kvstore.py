@@ -1620,6 +1620,21 @@ class TestMooncakeConfigTest:
 
 
 class TestStorageRuntimeConfigTest:
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            (None, 2048),
+            ('{"async": {}}', 2048),
+            ('{"async": {"max_keys_per_operation": 128}}', 128),
+            ('{"async": {"max_keys_per_operation": 4096}}', 4096),
+        ],
+    )
+    def test_key_budget_default_and_explicit_overrides(self, raw, expected):
+        config = StorageRuntimeConfig.from_extra_config(
+            raw, host_blocks=32, prefix_granularity=2, restore_to_host=True
+        )
+        assert config.scheduler.max_keys_per_operation == expected
+
     def test_clear_cache_drain_uses_the_existing_500_ms_default(self):
         config = StorageRuntimeConfig.from_extra_config(
             None, host_blocks=32, prefix_granularity=2, restore_to_host=True

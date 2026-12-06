@@ -95,6 +95,38 @@ fn settings() -> Settings {
         .unwrap()
 }
 
+#[test]
+fn completed_copy_keeps_device_timing_and_rejects_invalid_samples() {
+    interpreter();
+    Python::attach(|py| {
+        let globals = PyDict::new(py);
+        py.run(
+            c"
+record = dict(kind='prefix_load', op_id=7, op_generation=3,
+ request_id='r', admission_id=42, request_pool_index=2, slot_generation=9,
+ l2_rows=2, l2_bytes=128, pool_rows=0, pool_bytes=0, slot_state_image_bytes=0,
+ copy_batch_id=11, h2d_batch_timing=dict(batch_id=11, backend='dma',
+ group_ids=['full','state'], rows_by_group=[1,1], bytes=128,
+ elapsed_ms=2.5, status='measured', cpu_submit_ms=0.4, cpu_ack_ms=20.0))
+",
+            Some(&globals),
+            None,
+        )
+        .unwrap();
+        let record = globals.get_item("record").unwrap().unwrap();
+        let encoded = completion(&record).unwrap();
+        assert_eq!(encoded["copy_batch_id"], 11);
+        assert_eq!(encoded["h2d_batch_timing"]["elapsed_ms"], 2.5);
+        assert_eq!(encoded["h2d_batch_timing"]["cpu_ack_ms"], 20.0);
+        let timing = record.get_item("h2d_batch_timing").unwrap();
+        timing.set_item("elapsed_ms", f64::NAN).unwrap();
+        assert!(completion(&record).is_err());
+        timing.set_item("elapsed_ms", 2.5).unwrap();
+        timing.set_item("batch_id", 12).unwrap();
+        assert!(completion(&record).is_err());
+    });
+}
+
 fn install(scheduler: &mut Scheduler, writer: NonBlocking) -> CacheEvents {
     CacheEvents::install(settings(), "null", 2, 5, writer, scheduler).unwrap()
 }

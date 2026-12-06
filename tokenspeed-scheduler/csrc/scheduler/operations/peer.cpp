@@ -500,7 +500,8 @@ void Scheduler::startPeerHostLanding(Request& request) {
                                           std::numeric_limits<std::int64_t>::max(),
                                           {hashes.begin(), hashes.end()},
                                           hit.num_tokens,
-                                          std::move(tail)});
+                                          std::move(tail),
+                                          std::nullopt});
 }
 
 std::vector<PeerPageSlot> Scheduler::peerReusablePages(Request& request, std::int32_t hot_tokens) const {

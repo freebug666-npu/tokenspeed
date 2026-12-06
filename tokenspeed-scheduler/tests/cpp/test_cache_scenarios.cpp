@@ -2270,32 +2270,27 @@ TEST_F(ImageFollowsCanonicalHostEntrySuite, ARedirectedStoreAckRePointsTheImageT
     ExecutionEvent tick;
     tick.With(cache::StorageTick{1, false, true, StoragePressure{0, 0, 0}});
     scheduler_->Advance(std::move(tick));
-    const auto query_plan = PlanOnce();
-    std::vector<StorageOperation> query_operations;
-    for (const auto& operation : query_plan.Operations()) {
-        if (const auto* cache = std::get_if<CacheOperation>(&operation)) {
-            if (const auto* storage = std::get_if<StorageOperation>(cache)) query_operations.push_back(*storage);
+    StorageGetOperation get;
+    bool read_started = false;
+    for (std::size_t batch = 0; batch < 32; ++batch) {
+        const auto operations = ExtractCacheOpsOfKind<StorageOperation>(PlanOnce());
+        ASSERT_EQ(operations.size(), 1u);
+        const auto& operation = std::get<StorageOperation>(operations.front());
+        if (const auto* query = std::get_if<StorageQueryOperation>(&operation)) {
+            std::vector<std::uint8_t> present;
+            for (const auto& key : query->keys)
+                present.push_back(std::ranges::find(hashes, key.content_hash.ToString()) != hashes.end());
+            ExecutionEvent done;
+            done.With(
+                cache::StorageDone{query->op_id, present, true, std::vector<std::uint8_t>(query->keys.size(), 0)});
+            scheduler_->Advance(std::move(done));
+        } else {
+            get = std::get<StorageGetOperation>(operation);
+            read_started = true;
+            break;
         }
     }
-    ASSERT_EQ(query_operations.size(), 1u);
-    const auto& query = std::get<StorageQueryOperation>(query_operations.front());
-    std::vector<std::uint8_t> present;
-    for (const auto& key : query.keys) {
-        // This race stores complete pages only, not r3's unrelated tail.
-        present.push_back(std::ranges::find(hashes, key.content_hash.ToString()) != hashes.end());
-    }
-    ExecutionEvent query_done;
-    query_done.With(cache::StorageDone{query.op_id, present, true, std::vector<std::uint8_t>(query.keys.size(), 0)});
-    scheduler_->Advance(std::move(query_done));
-    const auto get_plan = PlanOnce();
-    std::vector<StorageOperation> get_operations;
-    for (const auto& operation : get_plan.Operations()) {
-        if (const auto* cache = std::get_if<CacheOperation>(&operation)) {
-            if (const auto* storage = std::get_if<StorageOperation>(cache)) get_operations.push_back(*storage);
-        }
-    }
-    ASSERT_EQ(get_operations.size(), 1u);
-    const auto& get = std::get<StorageGetOperation>(get_operations.front());
+    ASSERT_TRUE(read_started);
     ASSERT_EQ(get.keys.size(), 2u) << "[42 43] in both groups";
     ExecutionEvent resume;
     resume.With(cache::StorageTick{2, true, false, StoragePressure{0, 0, 0}});
@@ -2494,11 +2489,25 @@ TEST_F(L3PrefetchWindowSuite, TheLookaheadStopsAtMaxPrefetchTokensPastTheLocalHi
     ExecutionEvent tick;
     tick.With(cache::StorageTick{1, false, true, StoragePressure{0, 0, 0}});
     scheduler_->Advance(std::move(tick));
-    const ExecutionPlan plan = PlanOnce();
-    const auto queries = ExtractCacheOpsOfKind<StorageOperation>(plan);
-    ASSERT_EQ(queries.size(), 1u);
-    const auto& query = std::get<StorageQueryOperation>(std::get<StorageOperation>(queries.front()));
-    EXPECT_EQ(query.keys.size(), 16u);
+    std::size_t queried_keys = 0;
+    bool read_started = false;
+    for (std::size_t batch = 0; batch < 32; ++batch) {
+        const auto operations = ExtractCacheOpsOfKind<StorageOperation>(PlanOnce());
+        ASSERT_EQ(operations.size(), 1u);
+        const auto& operation = std::get<StorageOperation>(operations.front());
+        if (const auto* query = std::get_if<StorageQueryOperation>(&operation)) {
+            queried_keys += query->keys.size();
+            ExecutionEvent done;
+            done.With(cache::StorageDone{query->op_id, std::vector<std::uint8_t>(query->keys.size(), 1), true,
+                                         std::vector<std::uint8_t>(query->keys.size(), 0)});
+            scheduler_->Advance(std::move(done));
+        } else {
+            read_started = std::holds_alternative<StorageGetOperation>(operation);
+            break;
+        }
+    }
+    EXPECT_TRUE(read_started);
+    EXPECT_EQ(queried_keys, 16u);
 }
 
 TEST_F(L3PrefetchWindowSuite, AGapBelowMinPrefetchTokensStartsNoQuery) {
@@ -2547,6 +2556,18 @@ protected:
                                      std::vector<std::uint8_t>(num_keys, 0)});
         scheduler_->Advance(std::move(done));
     }
+
+    StorageGetOperation ReadAfterQueries() {
+        for (std::size_t batch = 0; batch < 32; ++batch) {
+            auto op = OnlyStorageOp(PlanOnce());
+            if (const auto* query = std::get_if<StorageQueryOperation>(&op)) {
+                Retire(query->op_id, query->keys.size());
+            } else {
+                return std::get<StorageGetOperation>(op);
+            }
+        }
+        throw std::runtime_error("query did not finish");
+    }
 };
 
 TEST_F(L3LeaseLifetimeSuite, AnAbortWhilePrefetchingCancelsTheQuery) {
@@ -2568,9 +2589,7 @@ TEST_F(L3LeaseLifetimeSuite, AnAbortWhilePrefetchingCancelsTheQuery) {
 TEST_F(L3LeaseLifetimeSuite, AnAbortReleasesTheReadyDataItHolds) {
     Submit(MakeRequestSpec("r", /*num_pages=*/8));
     Tick(1, /*allow_forward=*/true);
-    const auto query = std::get<StorageQueryOperation>(OnlyStorageOp(PlanOnce()));
-    Retire(query.op_id, query.keys.size());
-    const auto get = std::get<StorageGetOperation>(OnlyStorageOp(PlanOnce()));
+    const auto get = ReadAfterQueries();
     Retire(get.op_id, get.keys.size());
     // With forwards held back, the request leaves Prefetching holding its
     // Ready data instead of being admitted on it.
@@ -2591,9 +2610,7 @@ TEST_F(L3LeaseLifetimeSuite, AnAbortReleasesTheReadyDataItHolds) {
 TEST_F(L3LeaseLifetimeSuite, ClearPreparationDetachesAReadyLeaseSoHealthyStorageCanDrain) {
     Submit(MakeRequestSpec("r", /*num_pages=*/8));
     Tick(1, /*allow_forward=*/true);
-    const auto query = std::get<StorageQueryOperation>(OnlyStorageOp(PlanOnce()));
-    Retire(query.op_id, query.keys.size());
-    const auto get = std::get<StorageGetOperation>(OnlyStorageOp(PlanOnce()));
+    const auto get = ReadAfterQueries();
     Retire(get.op_id, get.keys.size());
     Tick(2, /*allow_forward=*/false);
     PlanOnce();
@@ -2877,9 +2894,7 @@ protected:
 TEST_F(L3KvEventsSuite, AnL3ReadOfAPrefixNeverPublishedHereIsNotAnEvent) {
     Submit(MakeRequestSpec("r", /*num_pages=*/8));
     Tick(1, /*allow_forward=*/true);
-    const auto query = std::get<StorageQueryOperation>(OnlyStorageOp(PlanOnce()));
-    Retire(query.op_id, query.keys.size());
-    const auto get = std::get<StorageGetOperation>(OnlyStorageOp(PlanOnce()));
+    const auto get = ReadAfterQueries();
     Retire(get.op_id, get.keys.size());
     ASSERT_GT(scheduler_->HostPoolCachedBlocks(), 0) << "the read landed Host entries";
     for (const KvCacheEvent& event : scheduler_->DrainKvEvents()) {

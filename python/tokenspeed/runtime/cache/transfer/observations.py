@@ -28,6 +28,7 @@ remain control-plane responsibilities.
 from collections import deque
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
+from time import perf_counter_ns
 from typing import TYPE_CHECKING, NamedTuple
 
 from tokenspeed.runtime.cache.transfer.ops import PrefixLoadTelemetry, RestoreTelemetry
@@ -89,6 +90,8 @@ class CopyBatchTiming:
     bytes: int
     elapsed_ms: float | None
     status: str
+    cpu_submit_ms: float | None = None
+    cpu_ack_ms: float | None = None
 
 
 class PendingCopyTiming:
@@ -105,11 +108,17 @@ class PendingCopyTiming:
         self.group_ids = tuple(group.group_id for group in groups)
         self.rows_by_group = tuple(counts)
         self.bytes = count_owned_rows(rows, groups).bytes
+        self.cpu_started_ns = perf_counter_ns()
+        self.cpu_submit_ms: float | None = None
         supported = device_kind in ("cuda", "npu")
         self.start = device_module.Event(enable_timing=True) if supported else None
         self.finish = device_module.Event(enable_timing=True) if supported else None
         if self.start is not None:
             self.start.record(stream)
+
+    def submitted(self) -> None:
+        """CPU command submission only; no device wait or query."""
+        self.cpu_submit_ms = (perf_counter_ns() - self.cpu_started_ns) / 1e6
 
     def complete(self, batch: "ObservationBatch") -> "ObservationBatch":
         """Read a retired sample once; the ACK queue has already queried finish."""
@@ -121,6 +130,8 @@ class PendingCopyTiming:
             self.bytes,
             self.start.elapsed_time(self.finish) if self.start is not None else None,
             "measured" if self.start is not None else "unsupported",
+            self.cpu_submit_ms,
+            (perf_counter_ns() - self.cpu_started_ns) / 1e6,
         )
         return ObservationBatch(
             tuple(

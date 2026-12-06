@@ -1982,7 +1982,7 @@ separate DRAM provider over RDMA:
   "tenant_id": "example-model",
   "async": {
     "max_operations": 32,
-    "max_keys_per_operation": 256,
+    "max_keys_per_operation": 2048,
     "wait_timeout_ms": 2000,
     "ready_timeout_ms": 1000,
     "clear_cache_drain_timeout_ms": 500,
@@ -2006,6 +2006,54 @@ explicitly. Without JSON connection settings, the client reads
 settings. `global_segment_size` defaults to 4 GiB, so explicitly set `0` for
 clients that must not mount storage. The default tenant is `default`.
 
+**3FS with a segment index.** Select `--kvstore-storage-backend hf3fs` to use
+native USRBIO payload I/O and the independent Mooncake 3FS index service. Mount
+3FS in each client and in the index service's filesystem-GC process. Run model
+workers as the normal model user with access to the mount and the USRBIO control
+directories. Pass an absolute path to `libhf3fs_api_shared.so`; no POSIX payload
+fallback is provided.
+
+```json
+{
+  "hf3fs": {
+    "directory": "/3fs/stage/task-cache",
+    "library": "/usr/lib/libhf3fs_api_shared.so",
+    "metadata_server_url": "http://127.0.0.1:29552",
+    "entries": 16,
+    "buffer_bytes": 67108864,
+    "timeout_ms": 10000,
+    "segment_bytes": 1073741824,
+    "read_rings": 2,
+    "metadata_timeout_ms": 5000,
+    "seal_idle_ms": 30000,
+    "fd_idle_ms": 10000
+  }
+}
+```
+
+The service's `--directory` is the client's directory plus
+`/usrbio-segment-v3`. Use a dedicated task directory. The engine supplies physical
+group kinds; Full KV and State use separate rolling streams. Segment capacity
+includes payload, alignment and checksummed manifests. Each object must fit in
+`buffer_bytes`, and a segment must also fit its manifests. Staging allocation per
+rank is approximately `(1 + read_rings) * buffer_bytes`, in addition to Host L2.
+
+The client merges touches, seals idle streams, sends writer heartbeats and expires
+idle read handles. QUERY positions can be reused by GET for a bounded time;
+expired or concurrently consumed hints require another lookup. Confirmed missing
+objects can be recomputed; native I/O errors retain ordinary backend-health
+handling. This backend restores into Host L2 before the existing L2-to-Device
+copy; it does not enable direct device I/O.
+
+The memory-only index has no HA or restart recovery yet. A catalog epoch prevents
+silently reusing an old directory with an empty ledger. A restart requires a fresh
+directory or explicit reconciliation of this task's files. Segment retirement
+hides its mappings; conditional purge and unlink happen in the service's single
+GC worker. Quota remains charged through deletion and the unlink grace period.
+Application quota release does not prove that 3FS has physically reclaimed its
+chunks; monitor actual free space and pending bytes independently. See the
+3FS index module's README for service limits, watermarks and GC settings.
+
 **Asynchronous preparation before admission.** Queries and GETs hold no
 Device pages or request-pool slots. Once a GET has retired on every owner,
 rows with full-length success on every owner become ordinary Host entries.
@@ -2024,10 +2072,21 @@ can prepare L3 hits; decode receives its missing cache from the prefill peer.
 The `async` object tunes this single execution path. Unspecified settings use
 the following defaults; unknown options are rejected:
 
+With metrics enabled, `tokenspeed:l3_host_stage_seconds` exposes per-call
+completion-poll timings and native 3FS read stages. Queue/backend durations
+retain the existing `tokenspeed:l3_io_seconds` counters without duplicate stage
+metrics. To include
+NPU/CUDA H2D device-event samples, enable the existing cache observation stream:
+set `TOKENSPEED_CACHE_EVENT_LOG=1`, set a bounded
+`TOKENSPEED_CACHE_EVENT_INSTANCE`, and select `--enable-async-logging`.
+`copy_device` measures the copy stream; `copy_submit` measures CPU submission;
+`copy_ack` includes delayed completion polling. These samples describe physical
+Host copies, including L2 hits, rather than proving a logical L3 hit.
+
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `max_operations` | `32` | Outstanding operations, including undelivered completions, Ready holds and quarantine |
-| `max_keys_per_operation` | `256` | Key limit per query, GET or PUT |
+| `max_keys_per_operation` | `2048` | Key limit per query, GET or PUT; an explicit value overrides this default |
 | `max_host_blocks` | `max(1, min(256, host_blocks // 2))` | Logical Host references across operations, Ready holds and quarantine; `host_blocks` is the Host pool's blocks in its densest group (the usable LCM parents times the largest packing) |
 | `metadata_entries` | `max(1, host_blocks * 4)` | Limit for negative-key metadata and for backup candidates |
 | `min_prefetch_tokens` | Model prefix granularity | Minimum extension beyond the local hit worth preparing |

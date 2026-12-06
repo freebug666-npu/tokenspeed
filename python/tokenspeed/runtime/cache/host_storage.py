@@ -349,3 +349,4 @@ class HostCacheResources:
     attention_backend_name: str
     draft_attention_backend_name: str
     checkpoint_granularities: tuple[tuple[str, int], ...] = ()
+    group_kinds: tuple[str, ...] = ()

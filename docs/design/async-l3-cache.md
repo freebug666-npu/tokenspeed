@@ -5,6 +5,50 @@ objects. The scheduler prepares Host data before ordinary Device admission.
 All requests still use the same matcher, admission planner, H2D operations and
 forward path. Selecting `--kvstore-storage-backend mooncake` selects this
 asynchronous implementation; there is no second synchronous scheduling mode.
+The `hf3fs` backend uses the same scheduler and executor path. Its native USRBIO
+client stages payloads in registered Host memory, while an independent compact
+index in the Mooncake repository resolves keys to rolling 3FS segments. No
+Provider/Replica/DRAM management is needed for that index.
+
+`tokenspeed:l3_host_stage_seconds` records individual local calls through the
+ordinary metrics exporter: executor completion-poll delay; the native 3FS
+client separates metadata lookup, cached location reuse,
+ring wait, file preparation and native I/O (including staging into Host L2).
+These are nested or parallel spans, not additive request latency. Labels carry
+rank, operation kind, stage and outcome; never request IDs or keys.
+Executor queue and adapter durations retain the existing cumulative
+`tokenspeed:l3_io_seconds` series, without a second per-call stage metric.
+
+With the existing opt-in cache observations, completed H2D batches reuse their
+device-event duration and add CPU command submission and CPU ACK delay. Device timing
+is read only after the ordinary completion event is ready, without an extra
+device synchronization. CPU ACK delay can include model compute and delayed
+polling; it must not be interpreted as device copy time. A batch shared by
+several operations emits one timing sample, while operation IDs remain in the
+bounded diagnostic log for joining a detailed timeline.
+
+The engine propagates physical group kinds to the 3FS writer. Full-history and
+State streams do not share segments; KV/State completeness remains the existing
+engine matcher's responsibility. The index stores SHA-256 key digests and
+44-byte location rows, plus hash buckets and a per-segment catalog. Segment
+touches drive coarse CLOCK retirement rather than per-key LRU. Checksummed
+append frames and a sealed footer enumerate a segment's keys for conditional
+purge, without an in-memory reverse index. The Master owns filesystem GC;
+clients own heartbeat, idle sealing and read-handle expiry.
+Namespace invalidation switches a per-directory generation before bounded
+segment retirement. The generation and live-file links add no per-key fields;
+old mappings stop resolving immediately, while GC and new publications can
+continue without a global catalog scan.
+
+The index selects explicit memory-only or WAL/snapshot persistence. Memory-only
+restart loses metadata and its epoch fences an unaccounted old cache root.
+Persistent startup recovers the location index and byte ledger before serving,
+retaining its epoch. Snapshot copies are bounded by one existing hash partition;
+there is no additional per-key dependency or recency metadata. HA is deferred.
+Unlinked segments remain charged through the configured grace interval. Quota
+release and physical 3FS chunk reclamation are distinct observations. See
+[server configuration](../configuration/server.md) for the required dedicated
+directory, native library, service endpoint and per-rank staging budget.
 
 ## Ownership
 
@@ -129,7 +173,25 @@ completion protocol; storage completion never substitutes for an H2D fence.
    prompt-end checkpoint needed for the longest restore.
 2. The storage subset of `plan.cache` carries a query with a monotonically
    increasing operation ID and immutable keys. Querying reserves no Device
-   pages or batch slots.
+   pages or batch slots. Host restoration first probes each required Full
+   group's first missing block, then queries history in bounded batches.
+   Every completion reuses the ordinary matcher: a Full gap removes later
+   queries, while State/window misses can choose an earlier checkpoint.
+   After the cold probe, history uses the configured bounded batch budget
+   (`max_keys_per_operation`, default 2048).
+   This avoids extra scheduler turns waiting behind another DP rank's forward.
+   Endpoint State is queried only after the Full boundary is confirmed, so a
+   missing partial tail does not trigger speculative older State queries.
+   A batch may overscan past a middle Full gap; the result prevents subsequent
+   history batches. Failed State groups batch
+   earlier checkpoints. If no checkpoint in the current bounded inventory
+   works, the next inventory moves below that window or the confirmed Full
+   gap, carrying its existing observations. This can find sparse earlier
+   State without growing one request's inventory beyond the operation's key
+   budget or querying confirmed Full objects again. All batches share the
+   original wait deadline and the `Prefetching` state's one outstanding lease.
+   This is the Host path; direct Device discovery uses its existing Master
+   prefix-query protocol.
 3. After all owners report existence, C++ runs the existing group matcher
    with these temporary hints. It pins warm dependencies only while allocating
    Host destinations, releasing those temporary references before returning

@@ -1456,6 +1456,8 @@ class HostCacheExecutor:
             if timing is not None and timing.finish is not None:
                 timing.finish.record(self.load_stream)
                 finish = timing.finish
+            if timing is not None:
+                timing.submitted()
             self._completions.push(
                 finish,
                 _Ack(

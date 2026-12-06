@@ -119,6 +119,7 @@ struct Context {
     lost_observations: AtomicU64,
     reported_log_losses: AtomicUsize,
     native_losses: OnceLock<CacheObservationLosses>,
+    metrics: OnceLock<Arc<ts_metrics::L3StageMetrics>>,
 }
 
 /// One publisher assigns sequences and enqueues complete lines in that order.
@@ -165,6 +166,7 @@ impl CacheEvents {
             lost_observations: AtomicU64::new(0),
             reported_log_losses: AtomicUsize::new(0),
             native_losses: OnceLock::new(),
+            metrics: OnceLock::new(),
         }));
         let sink = context.clone();
         let (observer, losses) = CacheEventObserver::new(move |event, request_id| {
@@ -189,6 +191,10 @@ impl CacheEvents {
         }
     }
 
+    pub(crate) fn observe_with(&self, metrics: Arc<ts_metrics::L3StageMetrics>) {
+        let _ = self.0.metrics.set(metrics);
+    }
+
     fn poll_python(&self, plane: &Bound<'_, PyAny>) -> PyResult<()> {
         let result = plane.call_method0("poll_cache_observations")?;
         let (records, dropped): (Bound<'_, PyList>, u64) = result.extract()?;
@@ -202,7 +208,22 @@ impl CacheEvents {
         }
         for record in records.iter() {
             match completion(&record) {
-                Ok(record) => self.0.emit(record),
+                Ok(record) => {
+                    if let Some(metrics) = self.0.metrics.get() {
+                        if let Some(timing) = record.get("h2d_batch_timing") {
+                            for (field, stage) in [
+                                ("elapsed_ms", "copy_device"),
+                                ("cpu_submit_ms", "copy_submit"),
+                                ("cpu_ack_ms", "copy_ack"),
+                            ] {
+                                if let Some(ms) = timing.get(field).and_then(Value::as_f64) {
+                                    metrics.observe("copy", stage, "ok", ms / 1000.0);
+                                }
+                            }
+                        }
+                    }
+                    self.0.emit(record);
+                }
                 Err(_) => self.0.loss("invalid_completion_record", 1),
             }
         }
@@ -441,7 +462,56 @@ fn completion(record: &Bound<'_, PyAny>) -> PyResult<Value> {
         }
     }
     // Identity/context fields supplied by Python must not shadow host labels.
-    let expected_fields = if kind == "snapshot_restore" { 19 } else { 12 };
+    let mut expected_fields = if kind == "snapshot_restore" { 19 } else { 12 };
+    if record.contains("copy_batch_id")? || record.contains("h2d_batch_timing")? {
+        expected_fields += 2;
+        let batch: Option<u64> = required(record, "copy_batch_id")?.extract()?;
+        let timing = required(record, "h2d_batch_timing")?;
+        result.insert(
+            "copy_batch_id".into(),
+            batch.map_or(Value::Null, Value::from),
+        );
+        if timing.is_none() {
+            result.insert("h2d_batch_timing".into(), Value::Null);
+        } else {
+            let timing = timing.cast::<PyDict>()?;
+            let batch_id: u64 = required(timing, "batch_id")?.extract()?;
+            let backend: String = required(timing, "backend")?.extract()?;
+            let groups: Vec<String> = required(timing, "group_ids")?.extract()?;
+            let rows: Vec<u64> = required(timing, "rows_by_group")?.extract()?;
+            let bytes: u64 = required(timing, "bytes")?.extract()?;
+            let elapsed: Option<f64> = required(timing, "elapsed_ms")?.extract()?;
+            let status: String = required(timing, "status")?.extract()?;
+            if batch != Some(batch_id)
+                || batch_id == 0
+                || backend.len() > 64
+                || groups.len() > 128
+                || groups.len() != rows.len()
+                || groups.iter().any(|g| g.len() > 128)
+                || !matches!(status.as_str(), "measured" | "unsupported")
+                || (status == "measured") != elapsed.is_some()
+                || elapsed.is_some_and(|x| !x.is_finite() || x < 0.0)
+            {
+                return Err(PyValueError::new_err("invalid copy timing"));
+            }
+            let mut encoded = json!({"batch_id":batch_id,"backend":backend,"group_ids":groups,"rows_by_group":rows,"bytes":bytes,"elapsed_ms":elapsed,"status":status});
+            let mut timing_fields = 7;
+            for field in ["cpu_submit_ms", "cpu_ack_ms"] {
+                if let Some(value) = timing.get_item(field)? {
+                    timing_fields += 1;
+                    let ms: Option<f64> = value.extract()?;
+                    if ms.is_some_and(|x| !x.is_finite() || x < 0.0) {
+                        return Err(PyValueError::new_err("invalid CPU copy timing"));
+                    }
+                    encoded[field] = ms.map_or(Value::Null, Value::from);
+                }
+            }
+            if timing.len() != timing_fields {
+                return Err(PyValueError::new_err("unexpected copy timing fields"));
+            }
+            result.insert("h2d_batch_timing".into(), encoded);
+        }
+    }
     if record.len() != expected_fields {
         return Err(PyValueError::new_err("unexpected cache observation fields"));
     }

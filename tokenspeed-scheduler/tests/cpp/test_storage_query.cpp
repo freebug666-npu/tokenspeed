@@ -29,6 +29,7 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -1014,6 +1015,121 @@ INSTANTIATE_TEST_SUITE_P(FullStateAndWindow, StorageWarmLifetimeTest,
                                                               WarmReadStage::kDetachBeforeQuarantine)));
 
 }  // namespace
+TEST(StorageQueryProgressTest, ColdHistoryStopsBeforeLaterPagesAndState) {
+    QueryCache cache(4, FullAndStates(4, 4, 2), 1024);
+    QueryPrompt prompt(1024, 4);
+    const auto prefix = prompt.Prefix(1024, false);
+    StorageQueryProgress progress{cache.coordinator.Storage().MissingStorageKeys(prefix, 2048)};
+    auto first = cache.coordinator.Storage().NextQueryBatch(prefix, progress, 2048);
+    ASSERT_EQ(first.query.keys.size(), 1u);
+    EXPECT_EQ(first.query.keys[0].group_id, 0u);
+    EXPECT_EQ(first.query.keys[0].content_hash, ContentHash{prompt.hashes[0]});
+    progress.pending = std::move(first.positions);
+    progress.Complete({});
+    EXPECT_TRUE(cache.coordinator.Storage().NextQueryBatch(prefix, progress, 2048).query.keys.empty());
+    EXPECT_TRUE(progress.Hits().empty());
+}
+
+TEST(StorageQueryProgressTest, HistoryGapPrunesLaterBatchesButKeepsEarlierState) {
+    QueryCache cache(4, FullAndStates(4, 4, 2), 1024);
+    QueryPrompt prompt(1024, 4);
+    const auto prefix = prompt.Prefix(1024, false);
+    StorageQueryProgress progress{cache.coordinator.Storage().MissingStorageKeys(prefix, 2048)};
+    std::size_t history_queries = 0, batches = 0;
+    for (; batches < 20; ++batches) {
+        auto batch = cache.coordinator.Storage().NextQueryBatch(prefix, progress, 128);
+        if (batch.query.keys.empty()) break;
+        std::vector<CacheKey> present;
+        for (const auto& key : batch.query.keys) {
+            if (key.group_id == 0) ++history_queries;
+            if (key.group_id != 0 || key.content_hash != ContentHash{prompt.hashes[2]}) present.push_back(key);
+        }
+        progress.pending = std::move(batch.positions);
+        progress.Complete(present);
+    }
+    EXPECT_LT(batches, 20u);
+    EXPECT_EQ(history_queries, 129u);  // one probe plus one bounded batch
+    EXPECT_EQ(cache.coordinator.Storage().ResumableStorageTokens(prefix, progress.Hits()), 8);
+    EXPECT_FALSE(cache.Restore(prefix, progress.Hits()).empty());
+    EXPECT_EQ(cache.coordinator.Prober().ProbePromptPrefix(prefix).host.num_common_tokens, 8);
+}
+
+TEST(StorageQueryProgressTest, SparseStateFallsBackWithoutQueryingHistoryTwice) {
+    QueryCache cache(4, FullAndStates(4, 4, 2), 1024);
+    QueryPrompt prompt(1024, 4);
+    const auto prefix = prompt.Prefix(1024, false);
+    StorageQueryProgress progress{cache.coordinator.Storage().MissingStorageKeys(prefix, 2048)};
+    std::unordered_set<CacheKey, CacheKeyHash> queried;
+    std::size_t batches = 0;
+    for (; batches < 20; ++batches) {
+        auto batch = cache.coordinator.Storage().NextQueryBatch(prefix, progress, 2048);
+        if (batch.query.keys.empty()) break;
+        std::vector<CacheKey> present;
+        for (const auto& key : batch.query.keys) {
+            EXPECT_TRUE(queried.insert(key).second);
+            if (key.group_id == 0 || key.content_hash == ContentHash{prompt.hashes[1]}) present.push_back(key);
+        }
+        progress.pending = std::move(batch.positions);
+        progress.Complete(present);
+    }
+    EXPECT_LT(batches, 8u);
+    EXPECT_EQ(cache.coordinator.Storage().ResumableStorageTokens(prefix, progress.Hits()), 8);
+    EXPECT_FALSE(cache.Restore(prefix, progress.Hits()).empty());
+    EXPECT_EQ(cache.coordinator.Prober().ProbePromptPrefix(prefix).host.num_common_tokens, 8);
+}
+
+TEST(StorageQueryProgressTest, WarmHistoryUsesBatchesAndRestoresTheLongestCheckpoint) {
+    QueryCache cache(4, FullAndStates(4, 4, 2), 1024);
+    QueryPrompt prompt(1024, 4);
+    const auto prefix = prompt.Prefix(1024, false);
+    StorageQueryProgress progress{cache.coordinator.Storage().MissingStorageKeys(prefix, 2048)};
+    std::size_t batches = 0, queried = 0;
+    for (; batches < 20; ++batches) {
+        auto batch = cache.coordinator.Storage().NextQueryBatch(prefix, progress, 2048);
+        if (batch.query.keys.empty()) break;
+        queried += batch.query.keys.size();
+        progress.pending = std::move(batch.positions);
+        progress.Complete(batch.query.keys);
+    }
+    EXPECT_EQ(batches, 3u);  // first page, remaining history, confirmed endpoint State
+    EXPECT_EQ(queried, 258u);
+    EXPECT_EQ(cache.coordinator.Storage().ResumableStorageTokens(prefix, progress.Hits()), 1024);
+    EXPECT_FALSE(cache.Restore(prefix, progress.Hits()).empty());
+    EXPECT_EQ(cache.coordinator.Prober().ProbePromptPrefix(prefix).host.num_common_tokens, 1024);
+}
+class StorageQueryEarlyStateWindowTest : public ::testing::TestWithParam<bool> {};
+
+TEST_P(StorageQueryEarlyStateWindowTest, FindsAnEarlierCheckpointOutsideTheFirstBoundedInventory) {
+    QueryCache cache(128, FullAndStates(128, 128, 7), 2048);
+    QueryPrompt prompt(100096, 128);
+    const auto prefix = prompt.Prefix(100096, false);
+    StorageQueryProgress progress{cache.coordinator.Storage().MissingStorageKeys(prefix, 2048)};
+    const ContentHash checkpoint{prompt.hashes[383]};
+    ASSERT_FALSE(Has(progress.inventory.keys, {.group_id = 1, .content_hash = checkpoint}));
+    std::unordered_set<CacheKey, CacheKeyHash> present;
+    const auto pages = GetParam() ? 384u : prompt.hashes.size();
+    for (std::size_t i = 0; i < pages; ++i)
+        present.insert({.group_id = 0, .content_hash = ContentHash{prompt.hashes[i]}});
+    for (std::uint32_t group = 1; group < 8; ++group) present.insert({.group_id = group, .content_hash = checkpoint});
+    std::unordered_set<CacheKey, CacheKeyHash> queried;
+    std::size_t batches = 0;
+    for (; batches < 32; ++batches) {
+        auto batch = cache.coordinator.Storage().NextQueryBatch(prefix, progress, 2048);
+        EXPECT_LE(progress.inventory.keys.size(), 2048u);
+        if (batch.query.keys.empty()) break;
+        std::vector<CacheKey> found;
+        for (const auto& key : batch.query.keys) {
+            EXPECT_TRUE(queried.insert(key).second) << "completed observations survive window changes";
+            if (present.contains(key)) found.push_back(key);
+        }
+        progress.pending = std::move(batch.positions);
+        progress.Complete(found);
+    }
+    EXPECT_LT(batches, 20u);
+    EXPECT_EQ(cache.coordinator.Storage().ResumableStorageTokens(prefix, progress.Hits()), 49152);
+}
+
+INSTANTIATE_TEST_SUITE_P(HistoryGap, StorageQueryEarlyStateWindowTest, ::testing::Bool());
 }  // namespace tokenspeed::test
 
 namespace tokenspeed::test {

@@ -150,6 +150,10 @@ fn decode_rows(bytes: &[u8]) -> Option<Vec<Vec<i32>>> {
 /// How long an idle loop waits for a request before checking `stop` again.
 const IDLE_WAIT: Duration = Duration::from_millis(10);
 
+fn dp_can_wait(rows: &[Vec<i64>]) -> bool {
+    rows.iter().all(|row| row[0] == 0 && row[6] == 0)
+}
+
 /// How long the scheduler's active page count is reused before it is taken
 /// again.
 const ACTIVE_PAGES_REFRESH: Duration = Duration::from_millis(100);
@@ -720,8 +724,8 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     /// PD bootstrap rooms reserved by admitted requests not yet registered
     /// with `transfer`.
     pending_rooms: PendingRooms,
-    /// No attention-DP rank had a batch last round, so an idle rank may wait
-    /// for requests without holding the others' collectives back.
+    /// No attention-DP rank had a batch or a pending metadata query last
+    /// round, so an idle rank may wait without delaying sibling lookups.
     dp_idle: bool,
     /// Without L3, the forward permission the scheduler last received; it
     /// starts allowed. With L3 every round's tick carries it.
@@ -3597,6 +3601,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             i64::from(*stop),
             i64::from(wants_prefill),
             i64::from(has_decode_work),
+            i64::from(
+                self.l3
+                    .as_ref()
+                    .is_some_and(|tier| tier.executor.has_pending_queries()),
+            ),
         ];
         let rows = if allow_unlock
             && (self.in_flight.is_empty() || self.peer.as_ref().is_some_and(Peer::lends_scheduler))
@@ -3614,7 +3623,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         };
         *stop = rows.iter().any(|row| row[3] != 0);
         let any_work = rows.iter().any(|row| row[0] > 0);
-        self.dp_idle = !any_work;
+        self.dp_idle = dp_can_wait(&rows);
         self.dp_wants_prefill = rows.iter().map(|row| row[4] != 0).collect();
         self.dp_has_decode_work = rows.iter().map(|row| row[5] != 0).collect();
         // The counter is rank-identical: it reads only the gathered rows.
@@ -4166,6 +4175,19 @@ fn prefix_hit_delta(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dp_frontends_wait_only_when_every_rank_has_no_batch_or_query() {
+        let mut rows = vec![vec![0; 7], vec![0; 7]];
+        assert!(super::dp_can_wait(&rows));
+        rows[1][6] = 1;
+        assert!(!super::dp_can_wait(&rows));
+        rows[1][6] = 0;
+        rows[0][0] = 1;
+        assert!(!super::dp_can_wait(&rows));
+        rows[0][0] = 0;
+        assert!(super::dp_can_wait(&rows));
+    }
+
     use super::*;
 
     #[test]
