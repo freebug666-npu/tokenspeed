@@ -98,6 +98,58 @@ impl Peer {
     /// Start the configured protocol owner.
     pub fn start(
         settings: PeerSettings,
+        member: usize,
+        layout: Arc<registered::Replica>,
+        mut listener: Option<PeerListener>,
+        scheduler: Arc<Mutex<Scheduler>>,
+        transfers: PeerTransfers,
+        retirement_bound_ms: u32,
+    ) -> Result<Self, PeerError> {
+        if member >= layout.members.len() {
+            return Err(PeerError::Topology);
+        }
+        if listener.is_some() != (member == 0) {
+            return Err(PeerError::Listener);
+        }
+        let port = listener.as_ref().map(PeerListener::port);
+        let name = settings.name.clone();
+        let incarnation = settings.incarnation;
+        let channel = listener
+            .take()
+            .map(|listener| {
+                start_endpoint(
+                    listener,
+                    layout.clone(),
+                    v1::Generation {
+                        name: normalize_peer_holder(&name).to_owned(),
+                        incarnation,
+                        epoch: 1,
+                    },
+                )
+            })
+            .transpose()?;
+        let geometry = layout
+            .members
+            .iter()
+            .map(|member| member.geometry.clone())
+            .collect();
+        let mut peer = Self::start_storage_compat(
+            settings,
+            PeerProgress::Coordinated,
+            member,
+            geometry,
+            None,
+            scheduler,
+            transfers,
+        )?;
+        peer.port = port;
+        peer.enable_versioned(layout, name, incarnation, channel, retirement_bound_ms)?;
+        Ok(peer)
+    }
+
+    /// Construct the local L3 coordinator; registered peers own the external endpoint.
+    pub fn start_storage_compat(
+        settings: PeerSettings,
         progress: PeerProgress,
         member: usize,
         replica: Vec<RankGeometry>,
@@ -188,10 +240,26 @@ impl Peer {
 
     /// Attach the local L3 provider to the protocol owner before issuing lookups.
     pub fn attach_storage_source(&mut self, source: storage_servicer::Service) {
+        self.enable_storage_restore();
         match &mut self.driver {
             Driver::Rounds(p) => p.attach_storage_source(source),
             Driver::Background(w) => w.send(Command::Storage(source)),
         }
+    }
+
+    /// Enable the L3 completion and fence join on every member before progress starts.
+    /// Ordinary registered peers keep their original report and fence protocol.
+    pub fn enable_storage_restore(&mut self) {
+        if self.routed_fences.is_some() || self.versioned.is_none() {
+            return;
+        }
+        assert!(
+            self.window.is_none(),
+            "configure L3 before starting peer progress"
+        );
+        let (routes, joined) = super::composition::Fences::new();
+        self.routed_fences = Some(Arc::new(Mutex::new(routes)));
+        self.fence = joined;
     }
 
     pub(crate) fn lends_scheduler(&self) -> bool {
@@ -219,6 +287,11 @@ impl Peer {
 
     /// Report to the normal replica collective (empty for the independent owner).
     pub fn report(&mut self) -> Vec<u8> {
+        if self.routed_fences.is_none() {
+            if let Some(control) = &self.versioned {
+                return control.lock().report();
+            }
+        }
         if let Some(fences) = &mut self.routed_fences {
             fences.lock().advance();
         }
@@ -227,7 +300,12 @@ impl Peer {
             Driver::Background(_) => Vec::new(),
         };
         match &mut self.versioned {
-            Some(v) => v.lock().report(legacy),
+            Some(v) => {
+                let mut out = Writer::new();
+                out.bytes(&legacy);
+                out.bytes(&v.lock().report());
+                out.finish()
+            }
             None => legacy,
         }
     }
@@ -261,20 +339,24 @@ impl Peer {
         if control.reader() {
             // The registered driver emits a terminal lookup answer on every path.
             // Keep shard admission deterministic across scheduler replicas.
-            if !self.scheduler.lock().enable_async_device_peer(false) {
-                return Err(PeerError::Configuration(
-                    "a registered reader requires peer exports and device landing",
-                ));
+            {
+                let mut scheduler = self.scheduler.lock();
+                if !scheduler.enable_async_device_peer(false) && control.layout.members.len() == 1 {
+                    if !scheduler.enable_async_host_peer() {
+                        return Err(PeerError::Configuration(
+                            "a registered reader requires peer exports",
+                        ));
+                    }
+                    control.async_host = true;
+                }
             }
             let Driver::Rounds(protocol) = &mut self.driver else {
                 unreachable!("versioned reader must be coordinated");
             };
             protocol.storage_layout = Some(layout);
-            let (routes, joined) = super::composition::Fences::new();
-            self.routed_fences = Some(Arc::new(Mutex::new(routes)));
-            self.versioned_fence = Some(fence);
-            self.fence = joined;
         }
+        self.versioned_fence = Some(fence.clone());
+        self.fence = fence;
         self.versioned = Some(Arc::new(Mutex::new(control)));
         Ok(())
     }
@@ -329,8 +411,30 @@ impl Peer {
         if self.versioned.is_none() {
             return self.agree(reports);
         }
-        let (legacy, versioned) = super::coordinated::Control::unpack(reports)?;
-        let mut round = self.agree(&legacy)?;
+        let (versioned, mut round) = if self.routed_fences.is_some() {
+            let mut legacy = Vec::with_capacity(reports.len());
+            let mut registered = Vec::with_capacity(reports.len());
+            for bytes in reports {
+                let mut input = Reader::new(bytes);
+                legacy.push(input.bytes().ok_or(PeerError::Report)?.to_vec());
+                registered.push(input.bytes().ok_or(PeerError::Report)?.to_vec());
+                input.finish(()).ok_or(PeerError::Report)?;
+            }
+            (
+                super::coordinated::Control::unpack(&registered)?,
+                self.agree(&legacy)?,
+            )
+        } else {
+            let registered = super::coordinated::Control::unpack(reports)?;
+            let now_us = registered.first().ok_or(PeerError::Report)?.now_us;
+            (
+                registered,
+                PeerRound {
+                    now_us,
+                    ..PeerRound::default()
+                },
+            )
+        };
         if let Some(w) = &self.window {
             w.drain(&mut round)?;
         }
@@ -436,6 +540,10 @@ impl Peer {
             .map(|v| v.lock())
             .filter(|v| v.reader())
         {
+            if self.routed_fences.is_none() {
+                reader.dispatch(fetches, lookups, now_us, &HashSet::new());
+                return Ok(());
+            }
             let partials = self
                 .composed
                 .register(&fetches, &reader.layout.contract, now_us)?;
@@ -521,6 +629,21 @@ impl Peer {
             Driver::Background(w) => w.send(Command::Metrics(logical, physical)),
         }
     }
+    /// Stop new registered attempts while weight-dependent sources drain.
+    pub fn invalidate(&mut self) {
+        if let Some(control) = &self.versioned {
+            control.lock().invalidate();
+        }
+    }
+
+    /// Seal the registered attempt; pending storage I/O keeps its lease until retirement.
+    pub fn cancel_request(&mut self, rid: &str) {
+        if let Some(control) = &self.versioned {
+            control.lock().cancel_request(rid);
+        }
+        self.end_lookup(rid, "cancelled");
+    }
+
     /// End measurements for a finished request.
     pub fn end_lookup(&mut self, rid: &str, outcome: &str) {
         match &mut self.driver {

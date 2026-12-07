@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 from tokenspeed_kernel.ops.attention.gdn import GdnStateCheckpoints
+from tokenspeed_kernel.ops.attention.kda import KdaPrefillConv
 from tokenspeed_kernel.ops.attention.mamba2 import (
     Mamba2ChunkMetadata,
     build_mamba2_chunk_metadata,
@@ -112,6 +113,9 @@ class Mamba2AttnBackend(CapacityPrefillBackend):
         # Retained capacity bounds are rewritten in place, so their plans are too.
         self._capacity_plans: list[tuple[torch.Tensor, Mamba2ChunkMetadata]] = []
 
+    def _prefill_scan_normalizes_qk(self) -> bool:
+        return False
+
     def _admits_capacity_prefill(self) -> bool:
         return True
 
@@ -174,6 +178,7 @@ class Mamba2AttnBackend(CapacityPrefillBackend):
         recurrent_state: torch.Tensor,
         query_start_loc: torch.Tensor,
         *,
+        layer_id: int,
         A_log: torch.Tensor,
         dt_bias: torch.Tensor,
         D: torch.Tensor | None,
@@ -186,8 +191,10 @@ class Mamba2AttnBackend(CapacityPrefillBackend):
         seq_len: int,
         num_real_tokens: int,
         lower_bound: float | None,
+        qk_l2norm: bool,
         cu_seqlens_cpu: torch.Tensor | None = None,
         state_checkpoints: GdnStateCheckpoints | None = None,
+        conv: KdaPrefillConv | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Chunked SSD scan from the gathered states; see the base seam.
 
@@ -197,6 +204,12 @@ class Mamba2AttnBackend(CapacityPrefillBackend):
         if state_checkpoints is not None:
             raise NotImplementedError(
                 f"{type(self).__name__} stores no in-forward State checkpoints"
+            )
+        if not qk_l2norm:
+            raise ValueError("Mamba2 has no q/k L2 norm for a convolution to take over")
+        if conv is not None:
+            raise NotImplementedError(
+                f"{type(self).__name__} applies no prefill convolution"
             )
         del seq_len, num_real_tokens
         D = _require_mamba2_inputs(

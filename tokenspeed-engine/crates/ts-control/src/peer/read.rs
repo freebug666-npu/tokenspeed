@@ -149,6 +149,18 @@ pub struct MemberRead {
 }
 
 impl MemberRead {
+    #[cfg(test)]
+    pub(super) fn pending_for_test() -> (Self, mpsc::Sender<ReadRetirement>) {
+        let (tx, result) = mpsc::channel();
+        (
+            Self {
+                sealed: Default::default(),
+                cancelling: Default::default(),
+                result,
+            },
+            tx,
+        )
+    }
     /// Stop claiming new batches. A batch claimed just before seal remains in flight.
     pub fn seal(&self) {
         self.sealed.store(true, Ordering::SeqCst);
@@ -392,9 +404,12 @@ impl Reads {
                         let storage = observation
                             .as_ref()
                             .is_some_and(ts_metrics::QueuedPeerRead::is_storage);
-                        let host_bytes =
-                            job.sources.iter().map(|(_, spans)| spans.host_bytes).sum();
-                        let disk_bytes = job.push.as_ref().map_or(0, PushJob::bytes);
+                        let host_bytes = if job.push.is_none() {
+                            job.sources.iter().map(|(_, spans)| spans.host_bytes).sum()
+                        } else {
+                            0
+                        };
+                        let disk_bytes = 0;
                         let mut transport = Duration::ZERO;
                         let mut read = || {
                             for (session, spans) in &job.sources {
@@ -412,24 +427,12 @@ impl Reads {
                             }
                             ReadOutcome::Complete
                         };
-                        // Start both transfers before waiting, and join both before
-                        // reporting. A failure without retirement keeps destinations held.
-                        let outcome = if let Some(push) = job.push {
-                            thread::scope(|scope| {
-                                let pushed = scope.spawn(|| {
-                                    pusher.push(
-                                        &push.endpoint,
-                                        &push.session,
-                                        push.budget,
-                                        push.items,
-                                    )
-                                });
-                                let outcome = read();
-                                match pushed.join() {
-                                    Ok(Ok(())) => outcome,
-                                    _ => ReadOutcome::Unretired,
-                                }
-                            })
+                        // The reference protocol requires a pinned offer for
+                        // Disk pushes. The storage compatibility queue has no
+                        // offer and must reject before any native access.
+                        let outcome = if job.push.is_some() {
+                            tracing::warn!("unbound Disk push rejected by storage read queue");
+                            ReadOutcome::FailedRetired
                         } else {
                             read()
                         };
@@ -619,27 +622,15 @@ mod tests {
     struct NoPushes;
 
     impl PagePusher for NoPushes {
-        fn push(&self, _: &str, _: &str, _: Duration, _: Vec<PushItem>) -> Result<(), String> {
-            Err("no pushes".into())
-        }
-    }
-
-    /// Records the pushes it is asked for and lands them.
-    struct Pushes(std::sync::Mutex<Vec<(String, usize)>>);
-
-    impl PagePusher for Pushes {
         fn push(
             &self,
-            endpoint: &str,
+            _: (u64, u64),
+            _: &str,
             _: &str,
             _: Duration,
-            items: Vec<PushItem>,
+            _: Vec<PushItem>,
         ) -> Result<(), String> {
-            self.0
-                .lock()
-                .unwrap()
-                .push((endpoint.to_owned(), items.len()));
-            Ok(())
+            Err("no pushes".into())
         }
     }
 
@@ -692,141 +683,39 @@ mod tests {
     }
 
     #[test]
-    fn a_job_reports_once_its_reads_and_its_push_ended() {
+    fn unbound_storage_push_is_rejected_before_reading_any_bytes() {
         let arena = Arena::new(64);
         arena.write(4, &[7; 8]);
-        let push = || PushJob {
-            endpoint: "holder:7200".into(),
-            session: "reader".into(),
-            budget: Duration::from_secs(1),
-            items: vec![PushItem {
-                group: 0,
-                block: 3,
-                spans: Vec::new(),
-            }],
-        };
-        let pushes = Arc::new(Pushes(Default::default()));
         let reads = Reads::start(
             Arc::new(arena.clone()),
-            pushes.clone(),
-            NonZeroUsize::new(1).unwrap(),
+            Arc::new(NoPushes),
+            NonZeroUsize::MIN,
         )
         .unwrap();
         reads.submit(ReadJob {
-            request_id: "r".into(),
+            request_id: "unbound".into(),
             sources: vec![(
                 "s".into(),
                 Spans {
                     sources: vec![4],
                     destinations: vec![32],
                     lengths: vec![8],
-                    host_bytes: 0,
+                    host_bytes: 8,
                 },
             )],
-            push: Some(push()),
+            push: Some(PushJob {
+                endpoint: "holder:7200".into(),
+                session: "reader".into(),
+                budget: Duration::from_secs(1),
+                items: Vec::new(),
+            }),
         });
         assert_eq!(
             wait_for(&reads),
-            vec![("r".to_owned(), ReadOutcome::Complete)]
+            vec![("unbound".into(), ReadOutcome::FailedRetired)]
         );
-        assert_eq!(
-            *pushes.0.lock().unwrap(),
-            vec![("holder:7200".to_owned(), 1)]
-        );
-        // A failed push fails the read it rides with.
-        let reads = Reads::start(
-            Arc::new(arena),
-            Arc::new(NoPushes),
-            NonZeroUsize::new(1).unwrap(),
-        )
-        .unwrap();
-        reads.submit(ReadJob {
-            request_id: "r".into(),
-            sources: vec![("s".into(), Spans::default())],
-            push: Some(push()),
-        });
-        assert_eq!(
-            wait_for(&reads),
-            vec![("r".to_owned(), ReadOutcome::Unretired)]
-        );
-    }
-
-    #[test]
-    fn push_and_read_overlap_concurrently() {
-        use std::sync::Barrier;
-        struct BReader {
-            arena: Arena,
-            barrier: Arc<Barrier>,
-            calls: std::sync::Mutex<Vec<usize>>,
-        }
-        impl PageReader for BReader {
-            fn read(&self, session: &str, spans: &Spans) -> Result<(), String> {
-                self.calls.lock().unwrap().push(spans.lengths.len());
-                self.barrier.wait();
-                self.arena.read(session, spans)
-            }
-        }
-        struct BPusher {
-            barrier: Arc<Barrier>,
-            fail: bool,
-        }
-        impl PagePusher for BPusher {
-            fn push(&self, _: &str, _: &str, _: Duration, _: Vec<PushItem>) -> Result<(), String> {
-                self.barrier.wait();
-                if self.fail {
-                    Err("push failed".into())
-                } else {
-                    Ok(())
-                }
-            }
-        }
-        let arena = Arena::new(64);
-        arena.write(0, &[9; 8]);
-        arena.write(8, &[4; 8]);
-        let push = || PushJob {
-            endpoint: "holder:7200".into(),
-            session: "r".into(),
-            budget: Duration::from_secs(1),
-            items: vec![PushItem {
-                group: 0,
-                block: 1,
-                spans: Vec::new(),
-            }],
-        };
-        for (fail, want) in [
-            (false, ReadOutcome::Complete),
-            (true, ReadOutcome::Unretired),
-        ] {
-            let barrier = Arc::new(Barrier::new(2));
-            let reader = Arc::new(BReader {
-                arena: arena.clone(),
-                barrier: barrier.clone(),
-                calls: Default::default(),
-            });
-            let reads = Reads::start(
-                reader.clone(),
-                Arc::new(BPusher { barrier, fail }),
-                NonZeroUsize::new(1).unwrap(),
-            )
-            .unwrap();
-            reads.submit(ReadJob {
-                request_id: "j".into(),
-                sources: vec![(
-                    "s".into(),
-                    Spans {
-                        sources: vec![0, 8],
-                        destinations: vec![24, 32],
-                        lengths: vec![8, 8],
-                        host_bytes: 0,
-                    },
-                )],
-                push: Some(push()),
-            });
-            assert_eq!(wait_for(&reads), vec![("j".into(), want)]);
-            assert_eq!(*reader.calls.lock().unwrap(), vec![2]);
-        }
-        assert_eq!(arena.read_bytes(24, 8), vec![9; 8]);
-        assert_eq!(arena.read_bytes(32, 8), vec![4; 8]);
+        assert_eq!(arena.read_bytes(32, 8), vec![0; 8]);
+        assert_eq!(arena.read_bytes(4, 8), vec![7; 8]);
     }
 
     #[test]
@@ -1067,7 +956,14 @@ mod tests {
             outcome: PushOutcome,
         }
         impl PagePusher for MockPusher {
-            fn push(&self, _: &str, _: &str, _: Duration, _: Vec<PushItem>) -> Result<(), String> {
+            fn push(
+                &self,
+                _: (u64, u64),
+                _: &str,
+                _: &str,
+                _: Duration,
+                _: Vec<PushItem>,
+            ) -> Result<(), String> {
                 unreachable!()
             }
             fn start_push_many(
@@ -1229,7 +1125,14 @@ mod tests {
             started: mpsc::Sender<()>,
         }
         impl PagePusher for DeferredPusher {
-            fn push(&self, _: &str, _: &str, _: Duration, _: Vec<PushItem>) -> Result<(), String> {
+            fn push(
+                &self,
+                _: (u64, u64),
+                _: &str,
+                _: &str,
+                _: Duration,
+                _: Vec<PushItem>,
+            ) -> Result<(), String> {
                 unreachable!()
             }
             fn start_push_many(

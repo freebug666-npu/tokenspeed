@@ -87,6 +87,9 @@ use crate::{
 
 const READ_CONCURRENCY: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 
+/// Common read retirement bound of the registered protocol.
+pub const DEFAULT_RETIREMENT_BOUND_MS: u32 = 300_000;
+
 /// Data-transfer endpoints owned by this member's peer read workers.
 pub struct PeerTransfers {
     /// Read remote Device and Host pages into local destinations.
@@ -504,6 +507,9 @@ pub struct VersionedChannel {
 struct DriverWake(std::sync::OnceLock<thread::Thread>);
 
 impl DriverWake {
+    fn register(&self) {
+        let _ = self.0.set(thread::current());
+    }
     fn run(&self, drive: impl FnOnce()) {
         // Earlier arrivals are in the queue; arrivals after the first drain must wake us.
         self.0.set(thread::current()).expect("one protocol worker");
@@ -609,13 +615,15 @@ impl Protocol {
         settings.name = normalize_peer_holder(&settings.name).to_owned();
         let members = replica.len();
         let geometry = replica.get(member).cloned().ok_or(PeerError::Report)?;
-        if listener.is_some() != (member == 0) {
+        if listener.is_some() && member != 0 {
             return Err(PeerError::Listener);
         }
         let (fence, fenced_plans) = mpsc::channel();
         let origin = Instant::now();
         let endpoint = listener
-            .map(|listener| start_endpoint(&settings, progress, replica, listener, scheduler))
+            .map(|listener| {
+                start_storage_compat_endpoint(&settings, progress, replica, listener, scheduler)
+            })
             .transpose()?;
         Ok(Self {
             storage_source: None,
@@ -996,7 +1004,7 @@ impl Protocol {
                     ),
                 );
             }
-            if let Some(endpoint) = &self.endpoint {
+            if self.member == 0 {
                 if self.metrics.is_some() {
                     self.lookup_times.insert(
                         lookup.lease.id,
@@ -1016,7 +1024,7 @@ impl Protocol {
                     storage
                         .lookup(lookup.lease.clone(), prompt, lookup.reused_pages)
                         .map_err(|e| e.to_string())
-                } else {
+                } else if let Some(endpoint) = &self.endpoint {
                     endpoint
                         .net
                         .request(
@@ -1027,6 +1035,8 @@ impl Protocol {
                             },
                         )
                         .map_err(|e| e.to_string())
+                } else {
+                    Err("no local storage source for lookup".to_owned())
                 };
                 if let Err(error) = result {
                     // No query was accepted, so no I/O retirement is needed.
@@ -1341,9 +1351,9 @@ impl Protocol {
 
     /// The first member sends what the steps asked for.
     fn send(&mut self, actions: Vec<(String, Action)>, now_us: i64) {
-        let Some(endpoint) = &self.endpoint else {
+        if self.member != 0 {
             return;
-        };
+        }
         for (request, action) in actions {
             let Some(landing) = self.landings.get(&request) else {
                 continue;
@@ -1404,11 +1414,13 @@ impl Protocol {
                     other => storage.request(other),
                 }
                 .map_err(|e| e.to_string())
-            } else {
+            } else if let Some(endpoint) = &self.endpoint {
                 endpoint
                     .net
                     .request(holder, &message)
                     .map_err(|e| e.to_string())
+            } else {
+                Err("no local storage source for request".to_owned())
             };
             if let Err(error) = result {
                 if layout {
@@ -1565,7 +1577,7 @@ impl Protocol {
     }
 }
 
-fn start_endpoint(
+fn start_storage_compat_endpoint(
     settings: &PeerSettings,
     progress: PeerProgress,
     replica: Vec<RankGeometry>,
@@ -1660,6 +1672,11 @@ fn start_endpoint(
                         if sharded {
                             continue;
                         }
+                    }
+                    // Registered replicas keep the reference v1-only network
+                    // contract. L3 completion messages are consumed internally.
+                    if discovery.lock().is_some() {
+                        continue;
                     }
                     match Inbound::decode(&frames) {
                         Ok(Inbound::Request(request)) if autonomous => {
@@ -1810,4 +1827,64 @@ mod tests {
             );
         }
     }
+}
+
+fn start_endpoint(
+    listener: PeerListener,
+    layout: Arc<registered::Replica>,
+    generation: v1::Generation,
+) -> Result<VersionedChannel, PeerError> {
+    let channel = listener.versioned_channel();
+    let PeerListener {
+        net,
+        received,
+        inbox,
+        versioned_wake,
+        ..
+    } = listener;
+    let net = Arc::downgrade(&net);
+    thread::Builder::new()
+        .name("ts-peer-demux".into())
+        .spawn(move || {
+            for frames in received {
+                if let [kind, payload] = frames.as_slice() {
+                    if kind.as_ref() == b"q" && payload.first() == Some(&0x10) {
+                        if let Some(v1::Message::LayoutReq(id, to)) =
+                            v1::Message::decode(payload, false)
+                        {
+                            let reply = v1::Message::LayoutReply(
+                                id,
+                                generation.clone(),
+                                layout.semantic,
+                                layout.digest,
+                                layout.descriptor.clone(),
+                            );
+                            let Some(net) = net.upgrade() else { return };
+                            if let Err(error) = net.versioned(&to, &reply) {
+                                tracing::warn!(to, %error, "peer layout reply not sent");
+                            }
+                        }
+                        continue;
+                    }
+                    if payload
+                        .first()
+                        .is_some_and(|tag| (0x11..=0x18).contains(tag))
+                    {
+                        if matches!(kind.as_ref(), b"q" | b"r") {
+                            if let Some(message) =
+                                v1::Message::decode(payload, kind.as_ref() == b"r")
+                            {
+                                let mut queue = inbox.lock();
+                                if queue.len() < 128 {
+                                    queue.push_back((Instant::now(), message));
+                                    versioned_wake.notify();
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+        })?;
+    Ok(channel)
 }

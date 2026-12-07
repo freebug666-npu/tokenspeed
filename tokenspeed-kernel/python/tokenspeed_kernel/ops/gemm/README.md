@@ -97,7 +97,11 @@ Like every `mv` kernel it is selected by the row count alone, in any forward.
 Startup kernel warmup compiles its binaries from any `mm` call that meets
 such a weight (`warm_gluon_mm_a16w16_skinny`, beside the TGV warm hook), so
 the row counts it takes need not run before serving; outside warmup the
-hooks cost `mm` one `is_warming_up()` check. `warm_gluon_mm_a16w16_decode`
+hooks cost `mm` one `is_warming_up()` check. The gfx950 pipelined GEMM,
+`gluon_mm_a16w16_pipelined_gfx950`, is an `mv` kernel of the same kind (row
+ranges per weight shape, alignment traits, `warm_gluon_mm_a16w16_pipelined`);
+it ranks ahead of the decode GEMM and behind the GEMVs.
+`warm_gluon_mm_a16w16_decode`
 does the same for the gfx950 decode GEMM: it compiles every config measured
 for the weight, whose row buckets a startup may not all reach. Both hooks
 fire on `mm`'s plain BF16 path only: a startup that reaches the weight no
@@ -313,6 +317,21 @@ distinct from block scaling. Native FP8 matrix arithmetic uses FP32
 accumulators but need not match sequential FP32 arithmetic.
 The small-row Triton and PyTorch rowwise GEMMs support NVIDIA SM100 and newer.
 
+`mm(x, w.t(), B_scales=s, quant="fp8")` with 16-bit `x` quantizes the rows
+per token (`quantize_fp8(granularity="token")`) and then runs the selected
+FP8 GEMM, which receives the `a_online_fp8` trait. A kernel with the
+`a16_activations` feature takes the 16-bit rows instead and multiplies them
+as they are. On gfx950 that is the FP8-weight decode GEMV
+(`gluon_mm_fp8_channel_gemv_gfx950`) at the decode rows where it measured
+faster: there the weight read sets the time, so quantizing the activations
+would only add a launch and a rounding. The result is the weight-only FP8
+product (more precise than the W8A8 one, not bit-identical to it); a decode
+row and a prefill row of the same token can therefore differ in the last
+bits, as they already can between any two GEMMs. Past those rows, the skinny
+FP8 GEMM, the Triton row-wise GEMM or, for prefill rows of the measured
+shapes, the Gluon per-channel GEMM (`gluon_mm_fp8_channel_gfx950`) run on the
+quantized rows. The AMD ops README documents these kernels and their shapes.
+
 ## Startup tuning coverage
 
 During `ops.tuning.autotune`, FlashInfer MXFP8, per-tensor FP8, CUTLASS NVFP4,
@@ -388,3 +407,49 @@ The ordinary `mm` wrapper applies bias. The kernel preserves a supplied output
 and rejects unsupported scale arguments. Its cached callable uses runtime row
 counts, so changing M does not add specializations. The provider is optional;
 builds without this FlashInfer module retain the existing registered kernels.
+
+
+## Weight-only block FP8 with BF16 activations
+
+`plan_w8a16_fp8_block_mm` binds the `gemm/w8a16_fp8_block_mm` operation
+once for a layer's input/output dimensions and numerical envelope. Its leaf
+accepts contiguous E4M3 `[N, K]` codes, FP32 `[ceil(N/128), ceil(K/128)]`
+scales and BF16 `[M, K]` input rows, and writes BF16 `[M, N]` output.
+It must compute with weights rounded as `BF16(FP32(code) * scale)` and
+preserve the selected envelope, without quantizing activations or retaining
+a decoded weight copy. A fused provider may use a different reduction order
+from a dense BF16 GEMM; bitwise equality across providers is not required.
+A provider declaring `batch_invariant` must preserve each row's result when
+the batch changes.
+
+The leaf calling convention is positional: `leaf(x_contiguous, codes, scales,
+out)`. All four tensors are contiguous with 16-byte-aligned base pointers;
+`out` is a preallocated BF16 `[M, N]` tensor that the leaf must write in place.
+Its return value is ignored. The wrapper skips the leaf for `M == 0` and
+returns an empty output. Optional bias
+is added in place by the wrapper after the projection and is never passed to
+the leaf; the wrapper returns the same output storage.
+
+The `operands_aligned_16`, `scales_aligned_16` and `out_aligned_16` traits
+guarantee base-pointer alignment only. A provider requiring aligned row starts
+must constrain the static `n`/`k` traits so its row byte widths, including
+`4 * ceil(K / 128)` for scales, satisfy that requirement.
+
+The fixed plan includes operand, scale and output base-pointer alignment. For
+fused dispatch, canonical codes and scales must already have 16-byte-aligned
+base pointers. The runtime validates this when processing loaded weights so
+misaligned storage fails before serving. Loading and dispatch share
+`validate_w8a16_fused_weight_alignment` from this kernel module.
+The wrapper also rejects unaligned
+weight views instead of copying the full weight on every forward. It normalizes
+only activation rows into aligned contiguous storage and validates the actual
+pointers before dispatch.
+Already aligned contiguous inputs pass through without a copy. The composite
+decoder keeps accepting unaligned weight views.
+
+Providers declare hardware, alignment and batch-invariance requirements in
+the registry. When no fused leaf supports the layer, the planner retains
+the existing block decoder plus planned BF16 GEMM, including partial blocks.
+This compatibility choice does not depend on the serving batch size; an
+explicit unavailable kernel override still fails. Both paths read canonical
+codes and scales on every forward, including after in-place weight updates.

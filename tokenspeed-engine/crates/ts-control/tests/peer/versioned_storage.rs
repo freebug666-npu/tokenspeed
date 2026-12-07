@@ -19,6 +19,7 @@
 // SOFTWARE.
 
 use super::*;
+use ts_control::peer::geometry::Spans;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use ts_control::peer::registered::{Member, Replica as RegisteredReplica};
 
@@ -79,7 +80,7 @@ result = ts.Scheduler(cfg)
 
 impl Group {
     fn new(width: usize, base: u64, storage: bool, reader: Arc<dyn PageReader>) -> Self {
-        let mut listener = PeerListener::bind("127.0.0.1", 0).unwrap();
+        let listener = PeerListener::bind("127.0.0.1", 0).unwrap();
         let name = format!("127.0.0.1:{}", listener.port());
         let geometries: Vec<_> = (0..width)
             .map(|rank| {
@@ -110,10 +111,8 @@ impl Group {
             })
             .collect();
         let layout = Arc::new(
-            RegisteredReplica::register([7; 32], wire.to_string().as_bytes(), &members).unwrap(),
+            RegisteredReplica::register([7; 32], wire.to_string().as_bytes(), &members, true).unwrap(),
         );
-        listener.set_registered_layout(layout.clone());
-        let mut channel = Some(listener.versioned_channel());
         let mut listener = Some(listener);
         let nodes = (0..width)
             .map(|rank| {
@@ -122,19 +121,20 @@ impl Group {
                 settings.incarnation = 1;
                 let mut peer = Peer::start(
                     settings,
-                    PeerProgress::Coordinated,
                     rank,
-                    geometries.clone(),
+                    layout.clone(),
                     listener.take(),
                     scheduler.clone(),
                     PeerTransfers {
                         reader: reader.clone(),
                         pusher: Arc::new(NoPushes),
                     },
+                    300_000,
                 )
                 .unwrap();
-                peer.enable_versioned(layout.clone(), name.clone(), 1, channel.take(), 0)
-                    .unwrap();
+                if storage {
+                    peer.enable_storage_restore();
+                }
                 Node { peer, scheduler }
             })
             .collect();
