@@ -103,6 +103,8 @@ fn native_master_roundtrip() {
             read_rings: 2,
             metadata_server_url: Some(metadata),
             metadata_timeout_ms: 5000,
+            metadata_cluster_id: "hf3fs-test".into(),
+            metadata_discovery_library: None,
             group_kinds: vec!["full_history".into(), "state".into()],
             seal_idle_ms: 5000,
             fd_idle_ms: 1000,

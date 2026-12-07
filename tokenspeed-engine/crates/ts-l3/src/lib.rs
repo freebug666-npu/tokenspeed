@@ -30,6 +30,7 @@
 //! here takes the GIL, calls the scheduler or touches the GPU.
 
 pub mod executor;
+mod hf3fs_discovery;
 mod hf3fs_index;
 mod hf3fs_metadata;
 mod hf3fs_native;

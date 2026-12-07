@@ -10,6 +10,21 @@ client stages payloads in registered Host memory, while an independent compact
 index in the Mooncake repository resolves keys to rolling 3FS segments. No
 Provider/Replica/DRAM management is needed for that index.
 
+With Peer Host landings, a request first restores a complete hot checkpoint
+through the existing Peer protocol. Only after its transfers retire and all
+groups are published does the ordinary Host L3 matcher query the missing
+suffix. This composes Peer and 3FS without treating an unpinned offer as local
+data. The Peer Ready hold remains pinned while the L3 read runs and becomes
+the base hold when a longer restore succeeds. A failed L3 read leaves the
+complete Peer prefix available for ordinary admission. For this path both
+sources land in Host and admission uses the existing H2D copies; the two
+reads of one request are sequential, while different requests remain async.
+Device Peer plus Host L3 is still rejected; this does not enable 3FS Direct L3.
+For PD Prefill requests carrying a Peer hint, Host L3 preparation waits until
+bootstrap permits Peer lookup and that lookup has resolved. Otherwise an early
+L3 probe could consume the prefix before Peer lookup can start. Requests without
+a Peer hint retain their existing early L3 preparation.
+
 `tokenspeed:l3_host_stage_seconds` records individual local calls through the
 ordinary metrics exporter: executor completion-poll delay; the native 3FS
 client separates metadata lookup, cached location reuse,

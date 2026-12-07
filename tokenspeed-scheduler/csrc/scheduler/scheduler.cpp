@@ -818,6 +818,13 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         return true;
     });
 
+    // A complete hot checkpoint becomes the local base of the ordinary L3
+    // suffix probe. Never expose unretired Peer destinations to that probe.
+    const bool peer_before_storage =
+        peer_host_landings_ && storage_transfers_ && config_.storage_config->restore_to_host;
+    if (peer_before_storage) {
+        for (const auto& request : requests_) preparePeer(*request);
+    }
     if (storage_transfers_) {
         ProfileSpan profile_span{"Scheduler::prepareStorage"};
         for (const auto& request : requests_) prepareStorage(*request);
@@ -826,7 +833,7 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         ProfileSpan profile_span{"Scheduler::prepareDisk"};
         for (const auto& request : requests_) prepareDisk(*request);
     }
-    if (peer_exports_) {
+    if (peer_exports_ && !peer_before_storage) {
         ProfileSpan profile_span{"Scheduler::preparePeer"};
         for (const auto& request : requests_) preparePeer(*request);
     }
@@ -838,8 +845,8 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
     std::vector<std::pair<Request*, std::shared_ptr<fsm::PeerHostGrant>>> local_candidates;
     for (const auto& request : requests_) {
         auto* looking = request->GetIf<fsm::PeerLooking>();
-        if (forward_allowed_ && looking && looking->host_grant && looking->host_grant->lookup_answered &&
-            !looking->host_grant->landing) {
+        if (!peer_before_storage && forward_allowed_ && looking && looking->host_grant &&
+            looking->host_grant->lookup_answered && !looking->host_grant->landing) {
             local_candidates.emplace_back(request.get(), std::move(looking->host_grant));
             request->Apply(fsm::FinishPeerLookupEvent{std::nullopt});
         }

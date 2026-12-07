@@ -254,8 +254,12 @@ void Scheduler::releaseStorage(Request& request) {
         if (admission->storage_hold && ownsStorageLease(admission->storage_hold->lease)) {
             admission->storage_hold.reset();
         }
-        // The base of a landed peer prefix is an L3/Disk hold as well.
-        admission->storage_base_hold.reset();
+        if (admission->storage_base_hold && peer_host_landings_ &&
+            admission->storage_base_hold->lease.IssuedBy(*peer_host_landings_)) {
+            admission->storage_hold = std::exchange(admission->storage_base_hold, std::nullopt);
+        } else {
+            admission->storage_base_hold.reset();
+        }
         admission->storage_prepared = true;
     }
 }
@@ -339,6 +343,9 @@ void Scheduler::prepareStorage(Request& request) {
     if (request.Is<fsm::PeerLooking>()) return;
     auto* admission = request.AdmissionResourcesPtr();
     if (admission == nullptr || admission->storage_prepared || !storage_allowed_) return;
+    // Peer lookup starts from Submitted, after PD bootstrap. Do not let an
+    // earlier Host L3 probe consume its hinted prefix while still Bootstrapping.
+    if (peer_host_landings_ && !admission->peer_prepared && !request.PeerHolder().empty()) return;
     admission->storage_prepared = true;
     // Decode uses its ordinary remote landing. No extra L3 handshake here.
     if (config_.role == Role::kD || config_.disable_prefix_cache) return;

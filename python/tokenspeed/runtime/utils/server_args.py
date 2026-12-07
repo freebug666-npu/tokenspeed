@@ -3098,7 +3098,7 @@ class ServerArgs:
         return (
             self.disaggregation_mode == "decode"
             and self.peer_prefix_port is not None
-            and self.kvstore_storage_backend == "mooncake"
+            and self.kvstore_storage_backend in ("mooncake", "hf3fs")
             and self.mapping.attn.tp_size == 1
             and self.kv_parallel_size == 1
         )
@@ -3141,7 +3141,11 @@ class ServerArgs:
                 (
                     "--kvstore-storage-backend",
                     self.kvstore_storage_backend is not None
-                    and self.l3_restore_to_host,
+                    and self.l3_restore_to_host
+                    and not (
+                        self.kvstore_storage_backend == "hf3fs"
+                        and self.peer_prefix_landing_tier == "host"
+                    ),
                 ),
                 (
                     "--pipeline-parallel-size > 1",

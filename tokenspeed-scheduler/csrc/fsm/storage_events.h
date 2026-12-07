@@ -69,6 +69,12 @@ struct FinishPrefetchEvent : InvalidTransitionHandler<FinishPrefetchEvent> {
 
     Prefetching::Continuation operator()(Prefetching&& state) {
         if (ready_deadline_us_) {
+            // A longer storage restore extends a completed Peer Host prefix.
+            // Keep that prefix pinned both for admission and for read failure.
+            if (state.Admission().storage_hold) {
+                _assert(!state.Admission().storage_base_hold, "a storage restore has one pinned base");
+                state.Admission().storage_base_hold = std::move(state.Admission().storage_hold);
+            }
             state.Admission().storage_hold =
                 StorageReadyHold{.lease = std::move(state.lease), .deadline_us = *ready_deadline_us_};
         }

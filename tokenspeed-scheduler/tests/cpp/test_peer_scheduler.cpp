@@ -1541,6 +1541,105 @@ SchedulerConfig DirectStorageConfigFor() {
     return cfg;
 }
 
+SchedulerConfig HostStorageConfigFor(bool hybrid) {
+    auto cfg = HostLandingConfigFor("reader", hybrid);
+    cfg.enable_l3_storage = true;
+    cfg.storage_config = StorageConfig{true, 8, 64, 24, 64, 64, 2, 100, 100, {8, 1048576, 1000}, {4, 524288, 500}};
+    return cfg;
+}
+
+TEST(PeerStorageSchedulerTest, HostPeerIsConsideredBeforeStorageAfterPdBootstrap) {
+    auto config = HostStorageConfigFor(true);
+    config.role = Role::kP;
+    SetTestSnapshotPool(config);
+    for (auto& group : config.cache_groups) {
+        group.transfer_policy =
+            group.attn_kind == AttnKind::kState ? CacheTransferPolicy::LatestSnapshot : CacheTransferPolicy::FullSuffix;
+    }
+    Scheduler reader{config};
+    Send(reader, cache::StorageTick{0, true, true, {0, 0, 0}});
+    Send(reader, cache::PeerTick{0});
+    reader.SubmitRequests(
+        {RequestSpec{.request_id = "r", .peer_holder = "holder", .tokens = MakeAlignedTokens(6, kP)}});
+    const auto waiting = Plan(reader);
+    EXPECT_TRUE(PrefillRows(waiting).empty());
+    for (const auto& operation : waiting.Operations()) {
+        if (const auto* cache = std::get_if<CacheOperation>(&operation)) {
+            EXPECT_FALSE(std::holds_alternative<StorageOperation>(*cache));
+        }
+    }
+    EXPECT_TRUE(reader.TakePeerLookups().empty());
+    Send(reader, pd::BootstrappedEvent{"r"});
+    Plan(reader);
+    const auto lookups = reader.TakePeerLookups();
+    ASSERT_EQ(lookups.size(), 1u);
+    EXPECT_EQ(lookups.front().holder, "holder");
+}
+
+TEST(PeerStorageSchedulerTest, HostStorageExtendsCompletePeerPrefixAndKeepsItOnReadFailure) {
+    const auto storage_ops = [](const ExecutionPlan& plan) {
+        std::vector<StorageOperation> result;
+        for (const auto& operation : plan.Operations()) {
+            if (const auto* cache = std::get_if<CacheOperation>(&operation)) {
+                if (const auto* storage = std::get_if<StorageOperation>(cache)) result.push_back(*storage);
+            }
+        }
+        return result;
+    };
+    for (bool hybrid : {false, true}) {
+        for (bool read_succeeds : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << "hybrid=" << hybrid << " success=" << read_succeeds);
+            Scheduler reader{HostStorageConfigFor(hybrid)};
+            Send(reader, cache::StorageTick{0, true, true, {0, 0, 0}});
+            Send(reader, cache::PeerTick{0});
+            const auto tokens = MakeAlignedTokens(6, kP);
+            reader.SubmitRequests({RequestSpec{.request_id = "r", .peer_holder = "holder", .tokens = tokens}});
+            const auto first = Plan(reader);
+            EXPECT_TRUE(PrefillRows(first).empty());
+            EXPECT_TRUE(storage_ops(first).empty());
+            const auto lookups = reader.TakePeerLookups();
+            ASSERT_EQ(lookups.size(), 1u);
+            Send(reader, cache::PeerLookupAnswered{.lease = lookups.front().lease, .num_tokens = 4});
+            const auto landing = Plan(reader);
+            ASSERT_EQ(landing.peer_fetches.size(), 1u);
+            EXPECT_TRUE(storage_ops(landing).empty());
+            const auto fetch = landing.peer_fetches.front();
+            EXPECT_EQ(fetch.end_tokens, 4);
+            // The production completion publishes every dependency, including State.
+            Send(reader, cache::PeerFetchDone{.request_id = "r", .num_tokens = 4});
+            std::optional<StorageGetOperation> get;
+            for (int batch = 0; batch < 16 && !get; ++batch) {
+                const auto plan = Plan(reader);
+                EXPECT_TRUE(PrefillRows(plan).empty());
+                const auto ops = storage_ops(plan);
+                ASSERT_EQ(ops.size(), 1u);
+                const auto& op = ops.front();
+                if (const auto* query = std::get_if<StorageQueryOperation>(&op)) {
+                    Send(reader, cache::StorageDone{query->op_id, std::vector<std::uint8_t>(query->keys.size(), 1),
+                                                    true, std::vector<std::uint8_t>(query->keys.size(), 0)});
+                } else {
+                    get = std::get<StorageGetOperation>(op);
+                }
+            }
+            ASSERT_TRUE(get);
+            const auto hashes = reader.PrefixHashesForTokens(tokens);
+            for (const auto& key : get->keys) {
+                if (key.group_id == 0) {
+                    EXPECT_NE(key.content_hash.ToString(), hashes[0]);
+                    EXPECT_NE(key.content_hash.ToString(), hashes[1]);
+                }
+            }
+            EXPECT_GT(reader.HostPoolPinnedBlocks(), 0);
+            Send(reader, cache::StorageDone{get->op_id, std::vector<std::uint8_t>(get->keys.size(), read_succeeds),
+                                            true, std::vector<std::uint8_t>(get->keys.size(), 0)});
+            const auto resumed = Plan(reader);
+            EXPECT_EQ(PrefillRows(resumed),
+                      (std::vector<std::pair<std::string, std::int32_t>>{
+                          {"r", read_succeeds ? static_cast<std::int32_t>(tokens.size()) - 1 : 4}}));
+        }
+    }
+}
+
 TEST(PeerStorageSchedulerTest, DirectRestoreUsesPeerAdmissionAndNeverAllocatesHostGetDestinations) {
     for (const bool hit : {false, true}) {
         Scheduler reader{DirectStorageConfigFor()};

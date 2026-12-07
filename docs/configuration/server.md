@@ -2214,9 +2214,37 @@ objects can be recomputed; native I/O errors retain ordinary backend-health
 handling. This backend restores into Host L2 before the existing L2-to-Device
 copy; it does not enable direct device I/O.
 
-The memory-only index has no HA or restart recovery yet. A catalog epoch prevents
-silently reusing an old directory with an empty ledger. A restart requires a fresh
-directory or explicit reconciliation of this task's files. Segment retirement
+For optional leader discovery, use `metadata_server_url` such as
+`etcd://https://etcd1:2379;https://etcd2:2379` and set `metadata_cluster_id` to
+the service's independent `hf3fs-` namespace. The client loads the SDK's
+`libtokenspeed_mooncake_discovery.so` from the Mooncake package; an explicit
+`metadata_discovery_library` or `TOKENSPEED_MOONCAKE_DISCOVERY_LIBRARY` may
+override it. This requires the namespaced discovery ABI. The existing
+`MOONCAKE_ETCD_CERT_DIR` and native SDK certificate settings apply unchanged.
+When SDK libraries bundle USRBIO, select that matching USRBIO library to avoid
+loading a second incompatible dependency set in the same worker.
+
+The compact service can reuse SDK etcd election with `--etcd-entry`,
+`--etcd-namespace`, `--advertise` (an HTTP origin) and `--discovery-library`.
+This mode requires an explicit shared `--directory` and memory-only persistence.
+Only the elected, initialized listener publishes readiness; lease loss fences
+requests and GC, stops its listener, and returns the process to candidacy.
+This phase preserves service availability, not old index contents. Each new
+leader creates a catalog epoch and uses `usrbio-segment-v3/epochs/<epoch>`.
+Clients reconstruct rings, handles and lookup caches for the new leader, while
+in-flight jobs retain their original client. Missing old data is a normal MISS.
+The first query can include generation-specific client setup. Existing pressure
+deadlines still apply and may choose recomputation for that request; discovery
+alone does not guarantee an immediate cache hit.
+One checksummed quota record per epoch preserves retained file charges across
+takeover without adding per-key fields or recovering the old index. Missing or
+corrupt records fail initialization; retained files are not automatically deleted.
+`retained_epoch_bytes` and `total_charged_bytes` complement current-index metrics.
+Shared-storage WAL/snapshot HA recovery remains separate future work.
+
+For a fixed HTTP origin, a catalog epoch prevents silently reusing an old
+directory with an empty ledger. A memory-only restart requires a fresh directory
+or explicit reconciliation of this task's files. Segment retirement
 hides its mappings; conditional purge and unlink happen in the service's single
 GC worker. Quota remains charged through deletion and the unlink grace period.
 Application quota release does not prove that 3FS has physically reclaimed its

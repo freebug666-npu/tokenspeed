@@ -72,6 +72,9 @@ fn marker(root: &Path, name: &str, value: &str) -> Result<String, StoreError> {
     fs::read_to_string(path).map_err(failed)
 }
 impl MetadataClient {
+    pub(crate) fn epoch(&self) -> &str {
+        &self.epoch
+    }
     pub(crate) fn connect(url: &str, timeout_ms: u64, root: &Path) -> Result<Self, StoreError> {
         let uri: ureq::http::Uri = url.parse().map_err(failed)?;
         if uri.scheme_str() != Some("http")

@@ -322,10 +322,11 @@ def test_peer_sharing_runs_with_the_host_tier_and_prefix_caching():
         _peer_args(peer_prefix_port=None).validate_peer_prefix_options()
 
 
-def test_decode_peer_publishes_l3_without_host_restore():
+@pytest.mark.parametrize("backend", ["mooncake", "hf3fs"])
+def test_decode_peer_publishes_l3_without_host_restore(backend):
     from tokenspeed.runtime.cache.l3.config import StorageRuntimeConfig
 
-    args = _peer_args(disaggregation_mode="decode", kvstore_storage_backend="mooncake")
+    args = _peer_args(disaggregation_mode="decode", kvstore_storage_backend=backend)
     args.validate_cache_options()
     config = StorageRuntimeConfig.from_extra_config(
         None,
@@ -341,6 +342,19 @@ def test_decode_peer_publishes_l3_without_host_restore():
     # Decode without Peer retains the existing storage restore path.
     args.peer_prefix_port = None
     assert args.l3_restore_to_host
+
+
+def test_3fs_host_restore_composes_with_peer_host_landings():
+    args = _peer_args(
+        disaggregation_mode="prefill",
+        kvstore_storage_backend="hf3fs",
+        peer_prefix_landing_tier="host",
+    )
+    args.validate_peer_prefix_options()
+    assert args.l3_restore_to_host
+    args.peer_prefix_landing_tier = "device"
+    with pytest.raises(ValueError, match="--kvstore-storage-backend"):
+        args.validate_peer_prefix_options()
 
 
 @pytest.mark.parametrize(

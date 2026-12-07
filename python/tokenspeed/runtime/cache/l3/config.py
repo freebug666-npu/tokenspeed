@@ -385,6 +385,8 @@ class Hf3fsStoreSettings:
     read_rings: int = 2
     metadata_server_url: str | None = None
     metadata_timeout_ms: int = 5000
+    metadata_cluster_id: str = "hf3fs-tokenspeed"
+    metadata_discovery_library: str | None = None
     seal_idle_ms: int = 30000
     fd_idle_ms: int = 10000
 
@@ -405,6 +407,8 @@ class Hf3fsStoreSettings:
             "read_rings",
             "metadata_server_url",
             "metadata_timeout_ms",
+            "metadata_cluster_id",
+            "metadata_discovery_library",
             "seal_idle_ms",
             "fd_idle_ms",
         }
@@ -430,8 +434,53 @@ class Hf3fsStoreSettings:
 
         if not isinstance(url, str):
             raise ValueError("L3 hf3fs metadata_server_url must be an HTTP URL")
+        discovered = url.startswith("etcd://")
         parsed = urlsplit(url)
-        if (
+        if discovered:
+            endpoints = url[7:].split(";")
+            for endpoint in endpoints:
+                parsed = urlsplit(endpoint)
+                if (
+                    parsed.scheme not in ("http", "https")
+                    or not parsed.hostname
+                    or parsed.username
+                    or parsed.password
+                    or parsed.query
+                    or parsed.fragment
+                    or parsed.path not in ("", "/")
+                ):
+                    raise ValueError(
+                        "L3 hf3fs etcd entry requires semicolon-separated HTTP(S) origins"
+                    )
+                _ = parsed.port
+            config = dict(config)
+            cluster = config.get("metadata_cluster_id", "hf3fs-tokenspeed")
+            if not isinstance(cluster, str) or not cluster.startswith("hf3fs-"):
+                raise ValueError("L3 hf3fs metadata_cluster_id must start with hf3fs-")
+            from tokenspeed.runtime.cache.l3.tls import configure_etcd_tls
+
+            configure_etcd_tls()
+            discovery = config.get("metadata_discovery_library") or os.environ.get(
+                "TOKENSPEED_MOONCAKE_DISCOVERY_LIBRARY"
+            )
+            if discovery is None:
+                import importlib.util
+
+                spec = importlib.util.find_spec("mooncake")
+                if spec is None or not spec.submodule_search_locations:
+                    raise ValueError(
+                        "3FS etcd discovery requires the Mooncake SDK discovery companion"
+                    )
+                discovery = os.path.join(
+                    spec.submodule_search_locations[0],
+                    "libtokenspeed_mooncake_discovery.so",
+                )
+            if not isinstance(discovery, str) or not os.path.isabs(discovery):
+                raise ValueError(
+                    "3FS metadata_discovery_library must be an absolute path"
+                )
+            config["metadata_discovery_library"] = discovery
+        if not discovered and (
             parsed.scheme != "http"
             or not parsed.hostname
             or parsed.username
@@ -441,7 +490,8 @@ class Hf3fsStoreSettings:
             or parsed.path not in ("", "/")
         ):
             raise ValueError("L3 hf3fs metadata_server_url must be an HTTP origin")
-        _ = parsed.port
+        if not discovered:
+            _ = parsed.port
         result = cls(**config, group_kinds=group_kinds)
         for name, value, maximum in (
             ("entries", result.entries, 4096),

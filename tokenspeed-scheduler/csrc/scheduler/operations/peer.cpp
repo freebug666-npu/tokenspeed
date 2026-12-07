@@ -282,6 +282,9 @@ void Scheduler::handleEvent(const cache::PeerFetchDone& event) {
                     looking->admission.storage_hold = std::move(saved_base);
                 }
                 request->Apply(fsm::FinishPeerLookupEvent{std::nullopt});
+                if (storage_transfers_ && config_.storage_config->restore_to_host) {
+                    request->AdmissionResourcesPtr()->storage_prepared = false;
+                }
             } else if (waiting) {
                 // The landing's hold takes the request's one hold slot. A Ready
                 // hold already there covers the prefix the landing extends: it
@@ -293,6 +296,9 @@ void Scheduler::handleEvent(const cache::PeerFetchDone& event) {
                     *landed > 0 ? std::optional{Deadline(peer_now_us_, config_.peer_config->host_ready_timeout_us)}
                                 : std::nullopt});
                 if (base) request->AdmissionResourcesPtr()->storage_base_hold = std::move(base);
+                if (storage_transfers_ && config_.storage_config->restore_to_host) {
+                    request->AdmissionResourcesPtr()->storage_prepared = false;
+                }
             }
             return;
         }

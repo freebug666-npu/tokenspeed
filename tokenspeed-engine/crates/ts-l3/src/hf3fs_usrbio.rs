@@ -56,6 +56,10 @@ pub struct UsrBioConfig {
     pub metadata_server_url: Option<String>,
     /// Complete RPC deadline.
     pub metadata_timeout_ms: u64,
+    /// Independent etcd election namespace for the upper 3FS index.
+    pub metadata_cluster_id: String,
+    /// SDK companion implementing namespaced discovery, when using etcd.
+    pub metadata_discovery_library: Option<PathBuf>,
     /// Group kinds in the scheduler's physical group order.
     pub group_kinds: Vec<String>,
     /// Idle writer segments are sealed by maintenance.
@@ -217,6 +221,14 @@ pub struct UsrBioStore {
 impl UsrBioStore {
     /// Require a real 3FS mount, explicit group types and a live metadata service.
     pub fn connect(directory: &Path, config: UsrBioConfig) -> Result<Self, StoreError> {
+        Self::connect_at_epoch(directory, config, None)
+    }
+
+    pub(crate) fn connect_at_epoch(
+        directory: &Path,
+        config: UsrBioConfig,
+        epoch: Option<&str>,
+    ) -> Result<Self, StoreError> {
         if config.entries == 0
             || config.entries > 4096
             || config.buffer_bytes == 0
@@ -248,7 +260,13 @@ impl UsrBioStore {
         let validated = IndexDirectory::connect(directory)?;
         let api = Api::load(&config.library)?;
         let mount = api.mount(&validated.directory)?;
-        let root = validated.directory.join("usrbio-segment-v3");
+        let mut root = validated.directory.join("usrbio-segment-v3");
+        if let Some(epoch) = epoch {
+            if epoch.len() != 32 || !epoch.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(StoreError("invalid discovered 3FS catalog epoch".into()));
+            }
+            root = root.join("epochs").join(epoch);
+        }
         fs::create_dir_all(&root).map_err(failed)?;
         let index = IndexDirectory::connect(&root)?;
         let metadata = Arc::new(MetadataClient::connect(
@@ -256,6 +274,11 @@ impl UsrBioStore {
             config.metadata_timeout_ms,
             &root,
         )?);
+        if epoch.is_some_and(|epoch| epoch != metadata.epoch()) {
+            return Err(StoreError(
+                "3FS leadership changed during client construction".into(),
+            ));
+        }
         let make_ring = |read| {
             Ring::new(
                 api.clone(),

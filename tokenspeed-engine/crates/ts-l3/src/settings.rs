@@ -93,9 +93,23 @@ impl Settings {
     pub fn start(&self) -> Result<Executor, crate::StoreError> {
         let store: Box<dyn Store> = match &self.store {
             StoreSettings::Memory => Box::new(process_memory_store()),
-            StoreSettings::Hf3fs { directory, config } => Box::new(
-                crate::hf3fs_usrbio::UsrBioStore::connect(directory, config.clone())?,
-            ),
+            StoreSettings::Hf3fs { directory, config } => {
+                if config
+                    .metadata_server_url
+                    .as_deref()
+                    .is_some_and(|entry| entry.starts_with("etcd://"))
+                {
+                    Box::new(crate::hf3fs_discovery::DiscoveredStore::connect(
+                        directory,
+                        config.clone(),
+                    )?)
+                } else {
+                    Box::new(crate::hf3fs_usrbio::UsrBioStore::connect(
+                        directory,
+                        config.clone(),
+                    )?)
+                }
+            }
             StoreSettings::Mooncake {
                 library,
                 setup,
@@ -188,6 +202,11 @@ impl Settings {
                         read_rings: config.getattr("read_rings")?.extract()?,
                         metadata_server_url: config.getattr("metadata_server_url")?.extract()?,
                         metadata_timeout_ms: config.getattr("metadata_timeout_ms")?.extract()?,
+                        metadata_cluster_id: config.getattr("metadata_cluster_id")?.extract()?,
+                        metadata_discovery_library: config
+                            .getattr("metadata_discovery_library")?
+                            .extract::<Option<String>>()?
+                            .map(PathBuf::from),
                         group_kinds: config.getattr("group_kinds")?.extract()?,
                         seal_idle_ms: config.getattr("seal_idle_ms")?.extract()?,
                         fd_idle_ms: config.getattr("fd_idle_ms")?.extract()?,

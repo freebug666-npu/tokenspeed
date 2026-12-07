@@ -225,9 +225,9 @@ void SchedulerConfig::Validate() const {
         if (std::ranges::any_of(cache_groups, [](const CacheGroupConfig& group) { return group.replayable; })) {
             throw std::invalid_argument("Scheduler: peer prefix sharing excludes replayable cache groups");
         }
-        if (enable_l3_storage && storage_config->restore_to_host) {
-            throw std::invalid_argument(
-                "Scheduler: peer prefix sharing requires L3 restoration through peer admission");
+        if (enable_l3_storage && storage_config->restore_to_host &&
+            peer_config->landing_tier != PeerLandingTier::kHost) {
+            throw std::invalid_argument("Scheduler: Host L3 restoration requires Peer Host landings");
         }
         if (peer_config->landing_tier == PeerLandingTier::kHost) {
             if (!HasHostCache()) {
