@@ -116,11 +116,10 @@ std::optional<PeerHostLandings::Started> PeerHostLandings::Start(const PromptPre
 
 bool PeerHostLandings::DeferState(std::uint64_t id) {
     const auto& landing = landings_.at(id);
-    return !landing.tail && std::ranges::any_of(landing.keys, [&](const CacheKey& key) {
-        return coordinator_.GroupIsState(key.group_id);
-    }) && std::ranges::any_of(landing.keys, [&](const CacheKey& key) {
-        return !coordinator_.GroupIsState(key.group_id);
-    });
+    return std::ranges::any_of(landing.keys,
+                               [&](const CacheKey& key) { return coordinator_.GroupIsState(key.group_id); }) &&
+           std::ranges::any_of(landing.keys,
+                               [&](const CacheKey& key) { return !coordinator_.GroupIsState(key.group_id); });
 }
 
 std::vector<CacheKey> PeerHostLandings::HistoryKeys(std::uint64_t id) const {
@@ -156,7 +155,8 @@ std::optional<std::int32_t> PeerHostLandings::Finish(const std::string& request_
                 coordinator_.Host().CacheHostBlock(landing.host_blocks[i], landing.keys[i],
                                                    /*inherited_metadata=*/std::nullopt);
             }
-            if (landing.tail) coordinator_.Host().CacheHostTail(landing.tail_prior, *landing.tail);
+            if (landing.tail && landing.keep_state)
+                coordinator_.Host().CacheHostTail(landing.tail_prior, *landing.tail);
         }
     } else {
         spdlog::debug("[Peer] rid={} Host landing confirmed {} of {} tokens; its blocks go back", request_id,

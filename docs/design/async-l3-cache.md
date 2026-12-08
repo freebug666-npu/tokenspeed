@@ -22,6 +22,11 @@ reads the shorter State under the same retained source pin. Publication and
 admission wait for the final Peer release acknowledgement and proven native
 retirement. Cancelling releases request ownership without recycling in-flight
 destinations. No Master dependency graph or new native I/O path is needed.
+This also covers a Peer checkpoint ending inside a page. Its partial history
+stays private with the original reservation; L3 must still supply every missing
+whole history page at the longer boundary. When Peer State is omitted, its
+shorter tail marker is not published. Falling back reads that State and
+publishes the complete shorter checkpoint, including its tail.
 
 Landings that cannot defer State, including non-versioned transfers and those
 extending an existing Ready hold, keep the ordinary complete-checkpoint path.
