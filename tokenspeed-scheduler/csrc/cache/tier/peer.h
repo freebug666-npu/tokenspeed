@@ -185,6 +185,9 @@ struct PeerFetchOperation {
     std::vector<std::string> prefix_hashes;
     std::vector<std::int32_t> tokens;
 
+    // Host composition keeps the short State unread until L3 needs fallback.
+    bool defer_state{false};
+
     bool operator==(const PeerFetchOperation&) const = default;
 };
 
@@ -239,8 +242,13 @@ struct PeerFetchDone {
     std::int64_t terminal_us{0};
     PeerLeaseId lease;
     bool frozen{false};
+    bool state_skipped{false};
 };
 struct PeerTargetRetired {
+    PeerLeaseId lease;
+};
+struct PeerHistoryReady {
+    std::string request_id;
     PeerLeaseId lease;
 };
 

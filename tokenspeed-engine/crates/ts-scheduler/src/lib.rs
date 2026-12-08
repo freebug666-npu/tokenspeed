@@ -834,6 +834,8 @@ mod ffi {
         prefix_hashes: Vec<String>,
         /// Prompt tokens through that boundary for exact checkpoint revalidation.
         tokens: Vec<i32>,
+        /// Hold the Peer State until Host L3 chooses the final checkpoint.
+        defer_state: bool,
     }
 
     /// The kind of a [`PeerEventView`].
@@ -853,6 +855,8 @@ mod ffi {
         FetchFrozen,
         /// All members certified retirement of a previously frozen target.
         TargetRetired,
+        /// Every member retired its private Host history; retain the source pin.
+        HostHistoryReady,
     }
 
     /// A peer event the replica agreed on. Fields other kinds do not use
@@ -886,6 +890,8 @@ mod ffi {
         checkpoint: Vec<u8>,
         /// FetchDone: the landing request.
         request_id: String,
+        /// A successful longer Host restore superseded the Peer State.
+        state_skipped: bool,
     }
 
     /// Duration and deadline headroom of a completed hard pin.
@@ -1112,6 +1118,11 @@ mod ffi {
             tokens: i32,
             retry: &mut bool,
         ) -> Result<Vec<PeerFetchView>>;
+        fn peer_host_storage_status(
+            scheduler: Pin<&mut Scheduler>,
+            request_id: &str,
+            lease: &PeerLeaseView,
+        ) -> u8;
         fn apply_peer_export(
             scheduler: Pin<&mut Scheduler>,
             event: &PeerEventView,
@@ -1591,6 +1602,11 @@ impl Scheduler {
         retry: &mut bool,
     ) -> Result<Vec<PeerFetchView>, cxx::Exception> {
         ffi::reserve_peer_host(self.pinned(), lease, tokens, retry)
+    }
+
+    /// Change only the holder's export ledger while holding the cache mutex.
+    pub fn peer_host_storage_status(&mut self, request_id: &str, lease: &PeerLeaseView) -> u8 {
+        ffi::peer_host_storage_status(self.pinned(), request_id, lease)
     }
 
     /// Change only the holder's export ledger while holding the cache mutex.

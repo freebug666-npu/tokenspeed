@@ -21,7 +21,7 @@
 //! V1 control traffic and votes advance from a common replica report on either CPU mesh.
 use super::{
     attempt::Attempt,
-    offers::{Offers, Vote, CLOSED, DONE, FREEZE, PINNED, READY},
+    offers::{Offers, Vote, CLOSED, DONE, FREEZE, HISTORY, PINNED, READY, RESUME},
     push::PagePusher,
     read::Reads,
     registered::Replica,
@@ -783,7 +783,7 @@ impl Control {
             for v in &r.votes {
                 let reply = match v.stage {
                     PINNED | CLOSED => self.offers.vote(i, v, s, now),
-                    READY | DONE | FREEZE => self
+                    READY | DONE | FREEZE | HISTORY | RESUME => self
                         .attempts
                         .get_mut(&v.key.lease)
                         .and_then(|a| a.vote(i, v, quarantine_us, now, round)),
@@ -816,6 +816,12 @@ impl Control {
         }
         let mut outgoing = Vec::new();
         for a in self.attempts.values_mut() {
+            if a.waiting_storage() {
+                let status = s.peer_host_storage_status(&a.lookup.request_id, &a.lookup.lease);
+                if let Some(vote) = a.storage_resolution(status, now) {
+                    self.votes.push(vote);
+                }
+            }
             if self.async_host {
                 if let Some(v) = a.reserve_host(s, &self.layout, now, round)? {
                     self.votes.push(v);
@@ -830,6 +836,13 @@ impl Control {
                 round,
             );
             if self.rank == 0 {
+                if let Some((seconds, outcome)) = a.take_host_restore_sample(now) {
+                    if let Some(metrics) = &self.meter {
+                        metrics.stage("host_l3_restore", outcome, seconds);
+                    }
+                    tracing::info!(event="ts_peer_host_l3_finished", rid=%a.lookup.request_id,
+                                   elapsed_s=seconds, outcome, "Peer and Host L3 reached their joint ready fence");
+                }
                 if let Some((path, extra, elapsed, hit)) = a.take_read_sample(now) {
                     let measured = if hit {
                         elapsed

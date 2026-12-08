@@ -257,6 +257,11 @@ void Scheduler::CancelStorageForClear() {
     for (auto& request : requests_) {
         releaseStorage(*request);
         if (peer_host_landings_) {
+            if (auto* admission = request->AdmissionResourcesPtr(); admission && admission->peer_history_hold) {
+                admission->peer_history_hold.reset();
+                admission->peer_history_keys.clear();
+                admission->peer_history_tokens = 0;
+            }
             if (const auto* prefetch = request->GetIf<fsm::Prefetching>();
                 prefetch != nullptr && prefetch->lease.IssuedBy(*peer_host_landings_)) {
                 request->Apply(fsm::FinishPrefetchEvent{std::nullopt});
@@ -845,6 +850,8 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
     std::vector<std::pair<Request*, std::shared_ptr<fsm::PeerHostGrant>>> local_candidates;
     for (const auto& request : requests_) {
         auto* looking = request->GetIf<fsm::PeerLooking>();
+        if (const auto* admission = request->AdmissionResourcesPtr(); admission && admission->peer_history_hold)
+            continue;
         if (!peer_before_storage && forward_allowed_ && looking && looking->host_grant &&
             looking->host_grant->lookup_answered && !looking->host_grant->landing) {
             local_candidates.emplace_back(request.get(), std::move(looking->host_grant));

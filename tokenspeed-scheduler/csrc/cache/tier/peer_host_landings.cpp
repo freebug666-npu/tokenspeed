@@ -114,6 +114,22 @@ std::optional<PeerHostLandings::Started> PeerHostLandings::Start(const PromptPre
     return Started{.lease = StorageLease{*this, id}, .fetch = std::move(fetch)};
 }
 
+bool PeerHostLandings::DeferState(std::uint64_t id) {
+    const auto& landing = landings_.at(id);
+    return !landing.tail && std::ranges::any_of(landing.keys, [&](const CacheKey& key) {
+        return coordinator_.GroupIsState(key.group_id);
+    }) && std::ranges::any_of(landing.keys, [&](const CacheKey& key) {
+        return !coordinator_.GroupIsState(key.group_id);
+    });
+}
+
+std::vector<CacheKey> PeerHostLandings::HistoryKeys(std::uint64_t id) const {
+    std::vector<CacheKey> keys;
+    for (const auto& key : landings_.at(id).keys)
+        if (!coordinator_.GroupIsState(key.group_id)) keys.push_back(key);
+    return keys;
+}
+
 bool PeerHostLandings::HasProgressPending() const {
     return std::ranges::any_of(landings_, [](const auto& entry) { return !entry.second.completed; });
 }
@@ -136,6 +152,7 @@ std::optional<std::int32_t> PeerHostLandings::Finish(const std::string& request_
     if (landed) {
         if (!landing.detached) {
             for (std::size_t i = 0; i < landing.keys.size(); ++i) {
+                if (!landing.keep_state && coordinator_.GroupIsState(landing.keys[i].group_id)) continue;
                 coordinator_.Host().CacheHostBlock(landing.host_blocks[i], landing.keys[i],
                                                    /*inherited_metadata=*/std::nullopt);
             }

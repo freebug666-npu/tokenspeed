@@ -440,8 +440,10 @@ StorageQuery StorageQueries::MissingStorageKeys(const PromptPrefix& prompt, std:
                 static_cast<std::size_t>(prompt.max_tokens / store_.PrefixGranularity()) <= prompt.prefix_hashes.size(),
             "storage query bound exceeds the supplied prefix hashes");
     const PrefixProbe local = prober_.ProbePromptPrefix(prompt);
+    const std::unordered_set<CacheKey, CacheKeyHash> held(prompt.held_host_keys.begin(), prompt.held_host_keys.end());
     StorageQuery query;
-    const auto local_tokens = std::max(local.device.num_common_tokens, local.host.num_common_tokens);
+    const auto local_tokens =
+        std::max({local.device.num_common_tokens, local.host.num_common_tokens, prompt.storage_floor_tokens});
     const auto floor = std::max(local.device.full_page_tokens, local.host.full_page_tokens);
     query.max_tokens = local_tokens;
     if (max_keys == 0 || prompt.max_tokens <= local_tokens) return query;
@@ -499,7 +501,7 @@ StorageQuery StorageQueries::MissingStorageKeys(const PromptPrefix& prompt, std:
         forEachStorageDependency(
             probe, *local.group_keys, suffix.device.full_page_tokens,
             [&](const CacheKey& key, std::int32_t logical_block) {
-                if (!fits || host_.ContainsHostCachedBlock(key) || selected.contains(key) ||
+                if (!fits || host_.ContainsHostCachedBlock(key) || held.contains(key) || selected.contains(key) ||
                     !distinct.insert(key).second)
                     return;
                 if (additional.size() == max_keys - query.keys.size()) {
@@ -547,7 +549,7 @@ std::optional<StorageQueryProgress> StorageQueries::EarlierQueryWindow(const Pro
             bound = std::min(bound, progress.inventory.key_boundaries[i] - progress.inventory.key_tokens[i]);
     }
     if (has_state) bound = std::min(bound, oldest_state - 1);
-    if (!missing || bound <= 0) return std::nullopt;
+    if (!missing || bound <= prompt.storage_floor_tokens) return std::nullopt;
     auto earlier = prompt;
     earlier.max_tokens = std::min(bound, prompt.max_tokens);
     earlier.tail.reset();
@@ -565,7 +567,8 @@ StorageQueryBatch StorageQueries::NextQueryBatch(const PromptPrefix& prompt, Sto
     _assert(progress.pending.empty(), "The previous query must retire before another batch is planned");
     StorageQueryBatch out;
     if (max_keys == 0) return out;
-    std::unordered_set<CacheKey, CacheKeyHash> possible;
+    const std::unordered_set<CacheKey, CacheKeyHash> held(prompt.held_host_keys.begin(), prompt.held_host_keys.end());
+    auto possible = held;
     for (std::size_t i = 0; i < progress.inventory.keys.size(); ++i) {
         if (progress.results[i] != StorageQueryProgress::Result::Miss) possible.insert(progress.inventory.keys[i]);
     }
@@ -584,7 +587,8 @@ StorageQueryBatch StorageQueries::NextQueryBatch(const PromptPrefix& prompt, Sto
         return out;
     };
     out.query.max_tokens = suffix.host.num_common_tokens;
-    if (suffix.host.num_common_tokens <= device.num_common_tokens) return fallback();
+    if (suffix.host.num_common_tokens <= std::max(device.num_common_tokens, prompt.storage_floor_tokens))
+        return fallback();
 
     struct History {
         std::size_t position;
@@ -595,7 +599,7 @@ StorageQueryBatch StorageQueries::NextQueryBatch(const PromptPrefix& prompt, Sto
     std::vector<std::size_t> first_history(store_.Groups().size(), std::numeric_limits<std::size_t>::max());
     forEachStorageDependency(
         suffix.host, *keys, suffix.device.full_page_tokens, [&](const CacheKey& key, std::int32_t block) {
-            if (host_.ContainsHostCachedBlock(key)) return;
+            if (host_.ContainsHostCachedBlock(key) || held.contains(key)) return;
             const auto found = progress.by_key.find(key);
             _assert(found != progress.by_key.end(), "An optimistic remote dependency belongs to the query inventory");
             const auto index = found->second;
@@ -681,7 +685,9 @@ StorageReservation StorageQueries::ReserveDiskPrefix(const PromptPrefix& prompt,
 StorageReservation StorageQueries::reserveStoragePrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
                                                         std::size_t max_blocks, std::size_t limit, bool* exact_retry,
                                                         const BlockPool* source_pool) {
-    const std::unordered_set<CacheKey, CacheKeyHash> remote(hits.begin(), hits.end());
+    const std::unordered_set<CacheKey, CacheKeyHash> held(prompt.held_host_keys.begin(), prompt.held_host_keys.end());
+    std::unordered_set<CacheKey, CacheKeyHash> remote(hits.begin(), hits.end());
+    remote.insert(prompt.held_host_keys.begin(), prompt.held_host_keys.end());
     // The Device-only probe: the reservation matches the Host suffix (Host and
     // remote) above its boundary again, under the same Host-suffix rule as
     // admission.
@@ -694,7 +700,7 @@ StorageReservation StorageQueries::reserveStoragePrefix(const PromptPrefix& prom
     std::vector<CacheBlockRef> warm_blocks;
     std::vector<std::uint32_t> groups;
     std::vector<std::int32_t> buckets;
-    while (candidate.max_tokens > device_only.num_common_tokens) {
+    while (candidate.max_tokens > std::max(device_only.num_common_tokens, prompt.storage_floor_tokens)) {
         // Release rejected candidates' warm pins before the next probe.
         warm_blocks.clear();
         groups.clear();
@@ -714,6 +720,7 @@ StorageReservation StorageQueries::reserveStoragePrefix(const PromptPrefix& prom
         bool missing_source = false;
         const auto pin = [&](const CacheKey& key, std::int32_t logical_block) {
             if (missing_source) return;
+            if (held.contains(key)) return;
             auto ref = store_.AcquireHostCachedBlock(key);
             if (ref) {
                 warm_blocks.push_back(std::move(ref));
@@ -769,7 +776,8 @@ StorageReservation StorageQueries::reserveStoragePrefix(const PromptPrefix& prom
 
 std::int32_t StorageQueries::ResumableStorageTokens(const PromptPrefix& prompt, std::span<const CacheKey> hits) const {
     if (hits.empty() || prompt.max_tokens <= 0) return 0;
-    const std::unordered_set<CacheKey, CacheKeyHash> remote(hits.begin(), hits.end());
+    std::unordered_set<CacheKey, CacheKeyHash> remote(hits.begin(), hits.end());
+    remote.insert(prompt.held_host_keys.begin(), prompt.held_host_keys.end());
     const PreparedPrefixKeys keys = prober_.ResolvePreparedPrefixKeys(prompt);
     const auto& group_keys = *keys;
     const PrefixProbe::Tier device_only =

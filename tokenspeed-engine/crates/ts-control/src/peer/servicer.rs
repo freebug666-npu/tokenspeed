@@ -334,6 +334,7 @@ pub fn empty_event() -> PeerEventView {
         terminal_us: 0,
         checkpoint: Vec::new(),
         request_id: String::new(),
+        state_skipped: false,
     }
 }
 

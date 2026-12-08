@@ -92,6 +92,8 @@ public:
     std::uint64_t QueryHitTokens() const { return query_hit_tokens_; }
     // Returns an empty lease when nothing was started.
     StorageLease StartRead(const PromptPrefix& prompt, std::span<const CacheKey> hits);
+    std::vector<CacheKey> ReadHits(std::uint64_t id) const;
+    void PublishRead(std::uint64_t id);
     void Complete(const cache::StorageDone& event);
     void QueueBackups(std::span<const CacheKey> keys);
     void StartBackups();
@@ -116,6 +118,7 @@ private:
         bool quarantined{false};
         bool retained_after_clear{false};
         CacheCoordinator::RecoveryMetadata recovery_metadata;
+        bool private_read{false};
 
         // Every admitted L3 operation has keys. Even an all-failed completion
         // supplies one result per key; no results means the operation is pending.

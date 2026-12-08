@@ -204,6 +204,63 @@ void Scheduler::handleEvent(const cache::PeerTargetRetired& event) {
     RetirePeerTarget(event.lease);
 }
 
+void Scheduler::handleEvent(const cache::PeerHistoryReady& event) {
+    auto attempt = peer_target_attempts_.find(event.request_id);
+    auto* request = findRequest(event.request_id);
+    if (!request || attempt == peer_target_attempts_.end() || attempt->second != event.lease) return;
+    StorageLease history;
+    if (auto* waiting = request->GetIf<fsm::Prefetching>(); waiting && waiting->lease.IssuedBy(*peer_host_landings_)) {
+        history = std::move(waiting->lease);
+        request->Apply(fsm::FinishPrefetchEvent{std::nullopt});
+    } else if (auto* looking = request->GetIf<fsm::PeerLooking>();
+               looking && looking->host_grant && looking->host_grant->landing) {
+        history = std::move(looking->host_grant->landing);
+        request->Apply(fsm::FinishPeerLookupEvent{std::nullopt});
+    }
+    if (!history) return;
+    auto* admission = request->AdmissionResourcesPtr();
+    admission->peer_history_keys = peer_host_landings_->HistoryKeys(history.OperationId());
+    admission->peer_history_tokens = peer_host_landings_->EndTokens(history.OperationId());
+    admission->peer_history_hold =
+        fsm::StorageReadyHold{.lease = std::move(history), .deadline_us = std::numeric_limits<std::int64_t>::max()};
+    admission->storage_prepared = false;
+    spdlog::debug("[Peer] rid={} private history ready at {}; State deferred", request->Id(),
+                  admission->peer_history_tokens);
+}
+
+std::uint8_t Scheduler::PeerHostStorageStatus(const std::string& rid, const PeerLeaseId& lease) {
+    const auto attempt = peer_target_attempts_.find(rid);
+    auto* request = findRequest(rid);
+    auto* admission = request ? request->AdmissionResourcesPtr() : nullptr;
+    if (attempt == peer_target_attempts_.end() || attempt->second != lease || !admission) return 3;
+    // The consensus event can be waiting at the scheduler's next head.
+    if (!admission->peer_history_hold) {
+        const auto* prefetch = request->GetIf<fsm::Prefetching>();
+        return request->Is<fsm::PeerLooking>() || (prefetch && prefetch->lease.IssuedBy(*peer_host_landings_)) ? 0 : 3;
+    }
+    if (request->Is<fsm::Prefetching>() || !admission->storage_prepared) return 0;
+    if (!admission->storage_hold || !ownsStorageLease(admission->storage_hold->lease)) return 2;
+    const auto id = admission->storage_hold->lease.OperationId();
+    const auto max_tokens = cacheablePrefixTokens(*request);
+    PromptPrefix prompt{.prefix_hashes = request->PromptPrefixHashes(max_tokens / config_.prefix_granularity),
+                        .tokens = request->TokenSlice(0, max_tokens),
+                        .max_tokens = max_tokens,
+                        .shared_prefix_tokens = request->SharedPrefixTokens(),
+                        .held_host_keys = admission->peer_history_keys,
+                        .storage_floor_tokens = admission->peer_history_tokens};
+    if (const auto count = max_tokens % config_.prefix_granularity; count > 0) {
+        const ContentHash prior =
+            prompt.prefix_hashes.empty() ? ContentHash{} : ContentHash{prompt.prefix_hashes.back()};
+        prompt.tail = TailPublication{.tail_tokens = count,
+                                      .hash = HashPrefixPage(request->TokenSlice(max_tokens - count, count), prior)};
+    }
+    const auto hits = storage_transfers_->ReadHits(id);
+    if (coordinator_.Storage().ResumableStorageTokens(prompt, hits) > admission->peer_history_tokens) {
+        return 1;
+    }
+    return 2;
+}
+
 void Scheduler::handleEvent(const cache::PeerFetchDone& event) {
     if (config_.peer_config && config_.peer_config->versioned_shards) {
         auto attempt = peer_target_attempts_.find(event.request_id);
@@ -244,6 +301,41 @@ void Scheduler::handleEvent(const cache::PeerFetchDone& event) {
         cost.success_rate += 0.125 * ((ok ? 1.0 : 0.0) - cost.success_rate);
     }
     if (peer_host_landings_) {
+        auto* admission = request ? request->AdmissionResourcesPtr() : nullptr;
+        if (admission && admission->peer_history_hold) {
+            // The private GET can expire while the Peer RELEASE ACK is in
+            // flight. An omitted State is never filled from unread memory.
+            const bool checkpoint_retained =
+                !event.state_skipped ||
+                (admission->storage_hold && ownsStorageLease(admission->storage_hold->lease) &&
+                 !storage_transfers_->ReadHits(admission->storage_hold->lease.OperationId()).empty());
+            if (event.state_skipped && event.num_tokens > 0)
+                peer_host_landings_->UseLongCheckpoint(admission->peer_history_hold->lease.OperationId());
+            const auto landed =
+                peer_host_landings_->Finish(event.request_id, checkpoint_retained ? event.num_tokens : 0);
+            _assert(landed.has_value(), "private Peer history owns a landing");
+            if (*landed > 0) {
+                peer_landed_tokens_ += static_cast<std::uint64_t>(*landed);
+                if (admission->storage_hold && ownsStorageLease(admission->storage_hold->lease) &&
+                    !peer_host_landings_->KeepsState(admission->peer_history_hold->lease.OperationId())) {
+                    storage_transfers_->PublishRead(admission->storage_hold->lease.OperationId());
+                    admission->storage_base_hold = std::move(admission->peer_history_hold);
+                } else {
+                    releaseStorage(*request);
+                    admission->storage_hold = std::move(admission->peer_history_hold);
+                }
+                admission->storage_hold->deadline_us =
+                    Deadline(peer_now_us_, config_.peer_config->host_ready_timeout_us);
+            } else {
+                ++peer_failed_landings_;
+                releaseStorage(*request);
+                admission->peer_history_hold.reset();
+            }
+            admission->peer_history_hold.reset();
+            admission->peer_history_keys.clear();
+            admission->peer_history_tokens = 0;
+            return;
+        }
         const auto* prefetch = request == nullptr ? nullptr : request->GetIf<fsm::Prefetching>();
         const bool waiting = prefetch != nullptr && prefetch->lease.IssuedBy(*peer_host_landings_);
         auto* active = request ? request->GetIf<fsm::PeerLooking>() : nullptr;
@@ -458,6 +550,12 @@ std::optional<PeerFetchOperation> Scheduler::ReservePeerHost(const PeerLeaseId& 
         peer_target_holds_.emplace(lease, peer_host_landings_->Blocks(started->lease.OperationId()));
     }
     grant->landing = std::move(started->lease);
+    const auto* owner = findRequest(grant->lookup.request_id);
+    const auto* admission = owner ? owner->AdmissionResourcesPtr() : nullptr;
+    if (storage_transfers_ && config_.storage_config->restore_to_host && config_.peer_config->versioned_shards &&
+        admission && !admission->storage_hold && !admission->storage_base_hold &&
+        cacheablePrefixTokens(*owner) - num_tokens >= config_.storage_config->min_prefetch_tokens)
+        started->fetch.defer_state = peer_host_landings_->DeferState(grant->landing.OperationId());
     return std::move(started->fetch);
 }
 
@@ -504,6 +602,10 @@ void Scheduler::startPeerHostLanding(Request& request) {
                   started->fetch.begin_tokens, hit.num_tokens, request.PeerHolder(),
                   started->fetch.destinations.size());
     if (config_.peer_config->versioned_shards) {
+        if (storage_transfers_ && config_.storage_config->restore_to_host && !admission.storage_hold &&
+            !admission.storage_base_hold &&
+            cacheablePrefixTokens(request) - hit.num_tokens >= config_.storage_config->min_prefetch_tokens)
+            started->fetch.defer_state = peer_host_landings_->DeferState(started->lease.OperationId());
         peer_target_attempts_.emplace(request.Id(), hit.lease);
         peer_target_holds_.emplace(hit.lease, peer_host_landings_->Blocks(started->lease.OperationId()));
         started->fetch.checkpoint = std::move(hit.checkpoint);

@@ -318,6 +318,8 @@ public:
     bool EnableAsyncHostPeer();
     bool EnableAsyncDevicePeer(bool adaptive);
     std::optional<PeerFetchOperation> ReservePeerHost(const PeerLeaseId& lease, std::int32_t num_tokens, bool& retry);
+    // 0: waiting, 1: longer L3 checkpoint, 2: read Peer State, 3: cancelled.
+    std::uint8_t PeerHostStorageStatus(const std::string& request_id, const PeerLeaseId& lease);
     bool ApplyPeerExport(const cache::PeerLookup& event, std::int64_t now_us);
     void ApplyPeerExport(const cache::PeerPin& event, std::int64_t now_us, const cache::PeerLookup* checkpoint);
     void ApplyPeerExport(const cache::PeerRelease& event, std::int64_t now_us);
@@ -760,6 +762,7 @@ private:
     void handleEvent(const cache::PeerLookupAnswered& event);
     void handleEvent(const cache::PeerFetchDone& event);
     void handleEvent(const cache::PeerTargetRetired& event);
+    void handleEvent(const cache::PeerHistoryReady& event);
     void handleEvent(const cache::StorageTick& event);
     void handleEvent(const cache::StorageDone& event);
     void handleEvent(const cache::DiskDone& event);

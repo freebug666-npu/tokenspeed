@@ -253,6 +253,7 @@ StorageLease StorageTransferManager::StartRead(const PromptPrefix& prompt, std::
                                    std::move(reservation.tail_prior),
                                    std::move(reservation.tail)});
     operations_.at(id).recovery_metadata = coordinator_.TrackRecoveryMetadata(prompt, reservation.num_tokens);
+    operations_.at(id).private_read = !prompt.held_host_keys.empty();
     commands_.push_back(std::move(op));
     return StorageLease{*this, id};
 }
@@ -298,7 +299,7 @@ void StorageTransferManager::Complete(const cache::StorageDone& event) {
                 published_.erase(ticket.keys[i]);
                 std::erase(published_order_, ticket.keys[i]);
             }
-            if (event.retired && !ticket.detached && ticket.success[i]) {
+            if (event.retired && !ticket.detached && !ticket.private_read && ticket.success[i]) {
                 coordinator_.Host().CacheHostBlock(ticket.blocks[i], ticket.keys[i],
                                                    /*inherited_metadata=*/std::nullopt);
                 // A successful accepted GET proves the immutable object also
@@ -306,7 +307,7 @@ void StorageTransferManager::Complete(const cache::StorageDone& event) {
                 rememberPublished(ticket.keys[i]);
             }
         }
-        if (event.retired && !ticket.detached && ticket.tail) {
+        if (event.retired && !ticket.detached && !ticket.private_read && ticket.tail) {
             coordinator_.Host().CacheHostTail(ticket.tail_prior, *ticket.tail);
         }
     }
@@ -317,6 +318,32 @@ void StorageTransferManager::Complete(const cache::StorageDone& event) {
         }
     }
     if (ticket.detached || kind == StorageKind::kPut) operations_.erase(it);
+}
+
+std::vector<CacheKey> StorageTransferManager::ReadHits(std::uint64_t id) const {
+    const auto it = operations_.find(id);
+    if (it == operations_.end() || it->second.kind != StorageKind::kGet || it->second.detached ||
+        it->second.quarantined)
+        return {};
+    const auto& ticket = it->second;
+    std::vector<CacheKey> hits;
+    for (std::size_t i = 0; i < ticket.success.size(); ++i)
+        if (ticket.success[i]) hits.push_back(ticket.keys[i]);
+    return hits;
+}
+
+void StorageTransferManager::PublishRead(std::uint64_t id) {
+    auto& ticket = operations_.at(id);
+    _assert(ticket.kind == StorageKind::kGet && ticket.Completed() && !ticket.detached && !ticket.quarantined,
+            "Only a retired, attached GET may publish");
+    if (!ticket.private_read) return;
+    for (std::size_t i = 0; i < ticket.success.size(); ++i) {
+        if (!ticket.success[i]) continue;
+        coordinator_.Host().CacheHostBlock(ticket.blocks[i], ticket.keys[i], std::nullopt);
+        rememberPublished(ticket.keys[i]);
+    }
+    if (ticket.tail) coordinator_.Host().CacheHostTail(ticket.tail_prior, *ticket.tail);
+    ticket.private_read = false;
 }
 
 void StorageTransferManager::detach(std::uint64_t id) noexcept {

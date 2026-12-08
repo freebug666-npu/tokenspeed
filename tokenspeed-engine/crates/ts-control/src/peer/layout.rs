@@ -1417,6 +1417,7 @@ mod tests {
         use crate::peer::composition::Landings;
         use ts_scheduler::{PeerFetchView, PeerLeaseView};
         let fetch = |id, holder: &str, end, destinations| PeerFetchView {
+            defer_state: false,
             request_id: "joined".into(),
             lease: PeerLeaseView {
                 reader: "r".into(),

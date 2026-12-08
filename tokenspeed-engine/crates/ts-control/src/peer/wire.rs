@@ -627,6 +627,7 @@ pub(crate) fn read_change(reader: &mut Reader<'_>) -> Option<PeerEventView> {
         terminal_us: 0,
         checkpoint: Vec::new(),
         request_id: String::new(),
+        state_skipped: false,
     })
 }
 
@@ -647,6 +648,7 @@ impl Prompt {
             terminal_us: 0,
             checkpoint: Vec::new(),
             request_id: String::new(),
+            state_skipped: false,
         }
     }
 }

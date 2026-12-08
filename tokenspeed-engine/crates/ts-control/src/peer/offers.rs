@@ -43,6 +43,8 @@ pub(super) const CLOSED: u8 = 2;
 pub(super) const READY: u8 = 3;
 pub(super) const DONE: u8 = 4;
 pub(super) const FREEZE: u8 = 5;
+pub(super) const HISTORY: u8 = 6;
+pub(super) const RESUME: u8 = 7;
 
 pub(super) fn manifest(pages: &[PeerPageView]) -> Digest {
     let mut sorted = pages.to_vec();

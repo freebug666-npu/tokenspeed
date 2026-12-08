@@ -164,6 +164,11 @@ struct AdmissionResources {
     // The Ready hold a peer Host landing extended: the landing's hold took
     // `storage_hold`, and the prefix below it stays held for as long.
     std::optional<StorageReadyHold> storage_base_hold;
+    // Private Peer history while L3 selects/reads the final checkpoint. This
+    // hold gates admission until the Peer protocol retires and releases.
+    std::optional<StorageReadyHold> peer_history_hold;
+    std::vector<CacheKey> peer_history_keys;
+    std::int32_t peer_history_tokens{0};
     // The request has asked its peer holder once (or has none to ask), and
     // what the holder answered.
     bool peer_prepared{false};

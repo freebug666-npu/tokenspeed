@@ -895,6 +895,7 @@ fn tier_feedback_follows_the_reserved_suffix_once_per_business_outcome() {
         let vote = a
             .reserve(
                 PeerFetchView {
+                    defer_state: false,
                     request_id: a.lookup.request_id.clone(),
                     lease: a.lookup.lease.clone(),
                     holder: k.holder.name.clone(),
@@ -949,6 +950,7 @@ fn restoring_a_queued_disk_offer_requires_a_disk_capable_holder_descriptor() {
     let disk = layout_at(4096, true);
     let (a, k, offer, _, reply) = tiered_offer(&disk, [PeerTier::Device, PeerTier::Disk], 4);
     let fetch = PeerFetchView {
+        defer_state: false,
         lease: a.lookup.lease.clone(),
         request_id: a.lookup.request_id.clone(),
         holder: k.holder.name.clone(),

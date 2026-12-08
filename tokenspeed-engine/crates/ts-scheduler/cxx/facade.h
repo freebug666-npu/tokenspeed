@@ -93,6 +93,7 @@ std::shared_ptr<tokenspeed::PeerPinRelease> peer_release_handle(tokenspeed::Sche
 bool enable_async_host_peer(tokenspeed::Scheduler& scheduler);
 bool enable_async_device_peer(tokenspeed::Scheduler& scheduler, bool adaptive);
 rust::Vec<PeerFetchView> reserve_peer_host(tokenspeed::Scheduler& scheduler, const PeerLeaseView& lease, std::int32_t tokens, bool& retry);
+std::uint8_t peer_host_storage_status(tokenspeed::Scheduler& scheduler, rust::Str request_id, const PeerLeaseView& lease);
 bool apply_peer_export(tokenspeed::Scheduler& scheduler, const PeerEventView& event, std::int64_t now_us);
 bool pin_peer_offer(tokenspeed::Scheduler& scheduler, const PeerEventView& event, std::int64_t now_us);
 bool close_peer_offer(tokenspeed::Scheduler& scheduler, const PeerLeaseView& lease, std::int64_t now_us);

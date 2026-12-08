@@ -561,6 +561,7 @@ mod tests {
 
     fn fetch() -> PeerFetchView {
         PeerFetchView {
+            defer_state: false,
             request_id: "r".into(),
             lease: PeerLeaseView {
                 reader: "reader:1".into(),

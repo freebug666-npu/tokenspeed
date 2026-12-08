@@ -23,7 +23,7 @@ use super::{
     coordinated::ReadPath,
     geometry::Spans,
     layout::PeerReadPlan,
-    offers::{manifest, prefix, Vote, DONE, FREEZE, READY},
+    offers::{manifest, prefix, Vote, DONE, FREEZE, HISTORY, READY, RESUME},
     push::PushTarget,
     read::{MemberRead, ReadRetirement, Reads},
     registered::Replica,
@@ -61,6 +61,7 @@ enum Phase {
     Pin,
     Renewing,
     Reading,
+    WaitingStorage,
     Quarantine { closed: bool },
     Closing(Disposition),
     Finished,
@@ -74,6 +75,10 @@ pub(super) struct Attempt {
     phase: Phase,
     fetch: Option<PeerFetchView>,
     plan: Option<MemberPlan>,
+    state_plan: Option<MemberPlan>,
+    skipped_state: bool,
+    resume_fallback: bool,
+    resume_abort: bool,
     job: Option<MemberRead>,
     votes: Vec<Option<u8>>,
     fenced: bool,
@@ -89,6 +94,7 @@ pub(super) struct Attempt {
     abort_sent: bool,
     renewed: bool,
     pin_started_us: Option<i64>,
+    host_pin_started_us: Option<i64>,
     retired_us: Option<i64>,
     retire_wait: bool,
     invalid: bool,
@@ -117,6 +123,10 @@ impl Attempt {
             phase: Phase::Discovery,
             fetch: None,
             plan: None,
+            state_plan: None,
+            skipped_state: false,
+            resume_fallback: false,
+            resume_abort: false,
             job: None,
             votes: Vec::new(),
             fenced: false,
@@ -132,6 +142,7 @@ impl Attempt {
             abort_sent: false,
             renewed: false,
             pin_started_us: None,
+            host_pin_started_us: None,
             retired_us: None,
             retire_wait: false,
             invalid: false,
@@ -399,11 +410,30 @@ impl Attempt {
         let hit = self.published_hit?;
         let path = self.read_path?;
         let f = self.fetch.as_ref()?;
+        // Storage waiting is not a measurement of the Peer transport.
+        if f.defer_state {
+            return None;
+        }
         let elapsed = self
             .retired_us
             .unwrap_or(now)
             .checked_sub(self.pin_started_us.take()?)?;
         Some((path, f.end_tokens - f.begin_tokens, elapsed, hit))
+    }
+    pub fn take_host_restore_sample(&mut self, now: i64) -> Option<(f64, &'static str)> {
+        let success = self.published_hit?;
+        if !matches!(self.phase, Phase::Closing(_) | Phase::Finished) {
+            return None;
+        }
+        let start = self.host_pin_started_us.take()?;
+        let outcome = if !success {
+            "error"
+        } else if self.skipped_state {
+            "ok"
+        } else {
+            "fallback"
+        };
+        Some(((now - start) as f64 / 1_000_000., outcome))
     }
     pub fn reserve(
         &mut self,
@@ -459,50 +489,64 @@ impl Attempt {
                 .map(|p| Some((*by_slot.get(&(p.group_id, p.slot))?, *p)))
                 .collect::<Option<Vec<_>>>();
             if let Some(pairs) = pairs {
-                let endpoints: Vec<_> = src.members.iter().map(|m| m.endpoint()).collect();
-                let local_member = &local.members[rank];
-                match PeerReadPlan::new(
-                    &src.contract,
-                    &local.contract,
-                    endpoints.len(),
-                    local.members.len(),
-                    rank,
-                )
-                .and_then(|planner| planner.plan(&endpoints, &local_member.endpoint(), &pairs))
-                {
-                    Ok(planned) => {
-                        let reads = planned
-                            .reads
-                            .into_iter()
-                            .map(|(i, s)| (src.members[i].geometry.session.clone(), s))
-                            .collect::<Vec<_>>();
-                        let pushes = planned
-                            .pushes
-                            .into_iter()
-                            .map(|(i, items)| {
-                                Some(PushTarget {
-                                    endpoint: src.members[i].geometry.push.clone()?,
-                                    session: local_member.geometry.session.clone(),
-                                    holder_incarnation: k.holder.incarnation,
-                                    offer_id: o.id,
-                                    items,
+                let read_path = ReadPath::from_tiers(
+                    k,
+                    src.members.len(),
+                    pairs.iter().map(|(page, _)| page.tier),
+                );
+                let build = |pairs: &[(PeerPageView, PeerPageView)]| {
+                    let endpoints: Vec<_> = src.members.iter().map(|m| m.endpoint()).collect();
+                    let local_member = &local.members[rank];
+                    let planned = PeerReadPlan::new(
+                        &src.contract,
+                        &local.contract,
+                        endpoints.len(),
+                        local.members.len(),
+                        rank,
+                    )
+                    .and_then(|planner| planner.plan(&endpoints, &local_member.endpoint(), pairs));
+                    match planned {
+                        Ok(planned) => Some(MemberPlan {
+                            reads: planned
+                                .reads
+                                .into_iter()
+                                .map(|(i, spans)| (src.members[i].geometry.session.clone(), spans))
+                                .collect(),
+                            pushes: planned
+                                .pushes
+                                .into_iter()
+                                .map(|(i, items)| {
+                                    Some(PushTarget {
+                                        endpoint: src.members[i].geometry.push.clone()?,
+                                        session: local_member.geometry.session.clone(),
+                                        holder_incarnation: k.holder.incarnation,
+                                        offer_id: o.id,
+                                        items,
+                                    })
                                 })
-                            })
-                            .collect::<Option<Vec<_>>>();
-                        if let Some(pushes) = pushes {
-                            // All members pair the same logical slots, including slots
-                            // whose physical destination belongs to a different rank.
-                            self.read_path = ReadPath::from_tiers(
-                                k,
-                                endpoints.len(),
-                                pairs.iter().map(|(p, _)| p.tier),
-                            );
-                            plan = Some(MemberPlan { reads, pushes });
-                        } else {
-                            tracing::warn!("peer reservation push target missing push endpoint");
+                                .collect::<Option<Vec<_>>>()?,
+                        }),
+                        Err(error) => {
+                            tracing::warn!(%error, "peer reservation cannot be planned");
+                            None
                         }
                     }
-                    Err(e) => tracing::warn!(%e, "peer reservation cannot be planned"),
+                };
+                if f.defer_state && host_reservation {
+                    let (state, history): (Vec<_>, Vec<_>) =
+                        pairs.into_iter().partition(|(_, target)| {
+                            local.contract.group_specs[target.group_id as usize].attn_kind
+                                == "state"
+                        });
+                    if let (Some(history), Some(state)) = (build(&history), build(&state)) {
+                        self.state_plan = Some(state);
+                        plan = Some(history);
+                    }
+                } else {
+                    plan = build(&pairs);
+                }
+                if plan.is_some() {
+                    self.read_path = read_path;
                 }
             }
         }
@@ -596,11 +640,13 @@ impl Attempt {
                     .landed
                     .push((f.request_id.clone(), f.begin_tokens, f.end_tokens));
             }
-            round.events.push(event(
+            let mut completion = event(
                 PeerEventKind::FetchDone,
                 f,
                 if ok { f.end_tokens } else { 0 },
-            ));
+            );
+            completion.state_skipped = ok && self.skipped_state;
+            round.events.push(completion);
         }
     }
     fn close(&mut self, d: Disposition, now: i64) -> Message {
@@ -626,7 +672,9 @@ impl Attempt {
             || self.offer.as_ref()?.id != v.offer
             || !matches!(
                 (self.phase, v.stage),
-                (Phase::Planning, READY) | (Phase::Reading, DONE | FREEZE)
+                (Phase::Planning, READY)
+                    | (Phase::Reading, DONE | FREEZE | HISTORY)
+                    | (Phase::WaitingStorage, RESUME)
             )
         {
             return None;
@@ -650,6 +698,10 @@ impl Attempt {
             return None;
         }
         *entry = Some(v.value);
+        if v.stage == RESUME {
+            self.resume_abort |= v.value == 3;
+            self.resume_fallback |= v.value == 2;
+        }
         if v.stage == DONE && v.value == 2 {
             self.seal();
             self.freeze(round);
@@ -664,9 +716,54 @@ impl Attempt {
             }
             self.phase = Phase::Pin;
             self.pin_started_us = Some(now);
+            if self.fetch.as_ref().is_some_and(|fetch| fetch.defer_state) {
+                self.host_pin_started_us = Some(now);
+            }
             self.votes.fill(None);
             self.deadline = now.saturating_add(2_000_000);
             return Some(Message::Pin(v.key.clone(), self.offer.clone()?));
+        }
+        if v.stage == RESUME {
+            self.votes.fill(None);
+            self.voted = false;
+            if self.invalid {
+                return Some(self.close(Disposition::Abort, now));
+            }
+            // Every member must have the longer complete checkpoint to omit
+            // the fallback State. A single miss makes all members read it.
+            if self.resume_abort {
+                return Some(self.close(Disposition::Abort, now));
+            }
+            if self.resume_fallback {
+                self.plan = self.state_plan.take();
+                self.phase = Phase::Reading;
+                // Preserve the original last-submit bound: the holder may
+                // reclaim this pin after that bound plus native retirement.
+                return None;
+            }
+            self.state_plan = None;
+            self.skipped_state = true;
+            return Some(self.close(Disposition::Complete, now));
+        }
+        if v.stage == HISTORY
+            && !self.retire_wait
+            && !self.frozen
+            && !self.invalid
+            && self.votes.iter().all(|v| *v == Some(1))
+        {
+            self.phase = Phase::WaitingStorage;
+            self.votes.fill(None);
+            self.voted = false;
+            self.resume_fallback = false;
+            self.resume_abort = false;
+            if let Some(fetch) = &self.fetch {
+                round.events.push(event(
+                    PeerEventKind::HostHistoryReady,
+                    fetch,
+                    fetch.end_tokens,
+                ));
+            }
+            return None;
         }
         if self.votes.contains(&Some(2)) {
             // All members reported retirement and at least one is Unknown.
@@ -757,6 +854,31 @@ impl Attempt {
         bound_ms > 0
             && now.saturating_duration_since(cutoff) >= Duration::from_millis(bound_ms.into())
             && now >= cutoff
+    }
+
+    pub fn waiting_storage(&self) -> bool {
+        self.phase == Phase::WaitingStorage && !self.voted
+    }
+
+    pub fn storage_resolution(&mut self, status: u8, now: i64) -> Option<Vote> {
+        if !self.waiting_storage() {
+            return None;
+        }
+        let value = if self.invalid || now >= self.deadline {
+            3
+        } else {
+            status
+        };
+        if value == 0 {
+            return None;
+        }
+        self.voted = true;
+        Some(Vote {
+            key: self.key.clone()?,
+            offer: self.offer.as_ref()?.id,
+            stage: RESUME,
+            value,
+        })
     }
 
     pub fn tick(
@@ -851,7 +973,11 @@ impl Attempt {
                     vote = Some(Vote {
                         key: self.key.clone().unwrap(),
                         offer: self.offer.as_ref().unwrap().id,
-                        stage: DONE,
+                        stage: if self.state_plan.is_some() {
+                            HISTORY
+                        } else {
+                            DONE
+                        },
                         value,
                     });
                 }
@@ -953,6 +1079,7 @@ mod verification {
         a.key = Some(key.clone());
         a.offer = Some(offer.clone());
         a.fetch = Some(PeerFetchView {
+            defer_state: false,
             request_id: "request".into(),
             lease,
             holder: key.holder.name.clone(),
@@ -967,6 +1094,151 @@ mod verification {
         a.grant(&key, &offer, true, 1);
         assert!(a.phase == Phase::Reading);
         (a, key, offer)
+    }
+
+    fn history_candidate() -> (Attempt, Key, Offer, PeerRound) {
+        let (mut attempt, key, offer) = granted_candidate();
+        attempt.host_pin_started_us = Some(1);
+        attempt.fetch.as_mut().unwrap().defer_state = true;
+        attempt.state_plan = Some(MemberPlan {
+            reads: vec![],
+            pushes: vec![],
+        });
+        let mut round = PeerRound::default();
+        for member in 0..8 {
+            assert!(attempt
+                .vote(
+                    member,
+                    &Vote {
+                        key: key.clone(),
+                        offer: offer.id,
+                        stage: HISTORY,
+                        value: 1
+                    },
+                    5_000_000,
+                    10,
+                    &mut round
+                )
+                .is_none());
+        }
+        assert!(attempt.waiting_storage());
+        assert_eq!(round.events.len(), 1);
+        assert_eq!(round.events[0].kind, PeerEventKind::HostHistoryReady);
+        (attempt, key, offer, round)
+    }
+
+    #[test]
+    fn longer_host_checkpoint_skips_peer_state_only_after_every_member_agrees() {
+        let (mut attempt, key, offer, mut round) = history_candidate();
+        assert!(attempt.storage_resolution(0, 11).is_none());
+        let vote = attempt.storage_resolution(1, 12).unwrap();
+        for member in 0..7 {
+            assert!(attempt
+                .vote(member, &vote, 5_000_000, 13, &mut round)
+                .is_none());
+        }
+        assert_eq!(
+            round.events.len(),
+            1,
+            "history is private while the source pin remains held"
+        );
+        assert!(matches!(
+            attempt.vote(7, &vote, 5_000_000, 13, &mut round),
+            Some(Message::Release(_, _, Disposition::Complete))
+        ));
+        assert_eq!(
+            round.events.len(),
+            1,
+            "a Release request alone cannot publish a prefix"
+        );
+        attempt.ack(
+            &key,
+            offer.id,
+            Disposition::Complete,
+            Closure::Closed,
+            &mut round,
+        );
+        assert_eq!(round.events[1].kind, PeerEventKind::FetchDone);
+        assert!(round.events[1].state_skipped);
+        assert_eq!(
+            attempt.take_host_restore_sample(100),
+            Some((0.000099, "ok"))
+        );
+        assert!(attempt.take_host_restore_sample(101).is_none());
+    }
+
+    #[test]
+    fn a_failed_host_member_reads_the_retained_peer_state_on_every_member() {
+        let (mut attempt, key, offer, mut round) = history_candidate();
+        let original_submit_until = attempt.submit_until;
+        let original_deadline = attempt.deadline;
+        for member in 0..8 {
+            assert!(attempt
+                .vote(
+                    member,
+                    &Vote {
+                        key: key.clone(),
+                        offer: offer.id,
+                        stage: RESUME,
+                        value: if member == 7 { 2 } else { 1 }
+                    },
+                    5_000_000,
+                    20,
+                    &mut round
+                )
+                .is_none());
+        }
+        assert!(attempt.phase == Phase::Reading);
+        assert_eq!(attempt.submit_until, original_submit_until);
+        assert_eq!(attempt.deadline, original_deadline);
+        assert!(!attempt.skipped_state);
+        assert!(attempt.state_plan.is_none());
+        assert!(attempt.plan.is_some());
+        for member in 0..8 {
+            let result = attempt.vote(
+                member,
+                &Vote {
+                    key: key.clone(),
+                    offer: offer.id,
+                    stage: DONE,
+                    value: 1,
+                },
+                5_000_000,
+                30,
+                &mut round,
+            );
+            assert_eq!(result.is_some(), member == 7);
+        }
+        attempt.ack(
+            &key,
+            offer.id,
+            Disposition::Complete,
+            Closure::Closed,
+            &mut round,
+        );
+        assert_eq!(round.events[1].num_tokens, 128);
+        assert!(!round.events[1].state_skipped);
+    }
+
+    #[test]
+    fn cancelled_host_restore_releases_the_pin_without_publishing_private_history() {
+        let (mut attempt, key, offer, mut round) = history_candidate();
+        attempt.invalidate();
+        let vote = attempt.storage_resolution(1, 11).unwrap();
+        assert_eq!(vote.value, 3);
+        for member in 0..8 {
+            let result = attempt.vote(member, &vote, 5_000_000, 12, &mut round);
+            assert_eq!(result.is_some(), member == 7);
+        }
+        attempt.ack(
+            &key,
+            offer.id,
+            Disposition::Abort,
+            Closure::Closed,
+            &mut round,
+        );
+        assert_eq!(round.events[1].num_tokens, 0);
+        assert!(!round.events[1].state_skipped);
     }
 
     // Enumerate the joint retirement observations on all eight members. Exercise

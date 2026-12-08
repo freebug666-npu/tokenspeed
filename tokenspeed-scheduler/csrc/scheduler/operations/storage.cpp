@@ -55,6 +55,8 @@ StorageStats Scheduler::GetStorageStats() const {
     for (const auto& request : requests_) {
         stats.waiting_requests += request->Is<fsm::Prefetching>();
         const auto* admission = request->AdmissionResourcesPtr();
+        stats.waiting_requests +=
+            admission != nullptr && admission->peer_history_hold.has_value() && !request->Is<fsm::Prefetching>();
         stats.ready_requests +=
             admission != nullptr && (admission->storage_hold.has_value() || admission->storage_base_hold.has_value());
     }
@@ -287,7 +289,9 @@ void Scheduler::prepareStorage(Request& request) {
                             .tokens = request.TokenSlice(0, state->max_tokens),
                             .max_tokens = state->max_tokens,
                             .tail = state->tail,
-                            .shared_prefix_tokens = request.SharedPrefixTokens()};
+                            .shared_prefix_tokens = request.SharedPrefixTokens(),
+                            .held_host_keys = state->Admission().peer_history_keys,
+                            .storage_floor_tokens = state->Admission().peer_history_tokens};
         // Another request's D2H/GET may have fulfilled this dependency. This
         // bounded local check does not rehash the prompt while it waits.
         const auto probe = coordinator_.Prober().ProbePromptPrefix(prompt);
@@ -370,16 +374,19 @@ void Scheduler::prepareStorage(Request& request) {
                                    .hash = HashPrefixPage(request.TokenSlice(bound - tail_tokens, tail_tokens), prior)};
         }
     };
-    const auto prompt = [&request, &hashes, &bound, &tail]() {
+    const auto prompt = [&request, &hashes, &bound, &tail, admission]() {
         return PromptPrefix{.prefix_hashes = hashes,
                             .tokens = request.TokenSlice(0, bound),
                             .max_tokens = bound,
                             .tail = tail,
-                            .shared_prefix_tokens = request.SharedPrefixTokens()};
+                            .shared_prefix_tokens = request.SharedPrefixTokens(),
+                            .held_host_keys = admission->peer_history_keys,
+                            .storage_floor_tokens = admission->peer_history_tokens};
     };
     setBound(max_tokens);
     const auto probe = coordinator_.Prober().ProbePromptPrefix(prompt());
-    const auto local = std::max(probe.device.num_common_tokens, probe.host.num_common_tokens);
+    const auto local =
+        std::max({probe.device.num_common_tokens, probe.host.num_common_tokens, admission->peer_history_tokens});
     if (max_tokens - local < limits.min_prefetch_tokens) {
         spdlog::debug("[L3] rid={} missing_tokens={} below prefetch minimum={}", request.Id(), max_tokens - local,
                       limits.min_prefetch_tokens);

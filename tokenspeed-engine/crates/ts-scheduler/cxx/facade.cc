@@ -284,6 +284,7 @@ void advance_peer(tokenspeed::Scheduler& scheduler, std::int64_t now_us, rust::S
             case PeerEventKind::FetchDone:
             case PeerEventKind::FetchFrozen:
             case PeerEventKind::TargetRetired:
+            case PeerEventKind::HostHistoryReady:
                 break;
         }
     }
@@ -309,6 +310,10 @@ void advance_peer(tokenspeed::Scheduler& scheduler, std::int64_t now_us, rust::S
             case PeerEventKind::TargetRetired:
                 execution_event.With(tokenspeed::cache::PeerTargetRetired{.lease = FromView(event.lease)});
                 break;
+            case PeerEventKind::HostHistoryReady:
+                execution_event.With(tokenspeed::cache::PeerHistoryReady{.request_id = std::string(event.request_id),
+                                                                         .lease = FromView(event.lease)});
+                break;
             case PeerEventKind::FetchFrozen:
             case PeerEventKind::FetchDone:
                 execution_event.With(tokenspeed::cache::PeerFetchDone{.request_id = std::string(event.request_id),
@@ -317,7 +322,8 @@ void advance_peer(tokenspeed::Scheduler& scheduler, std::int64_t now_us, rust::S
                                                                       .writable_us = event.writable_us,
                                                                       .terminal_us = event.terminal_us,
                                                                       .lease = FromView(event.lease),
-                                                                      .frozen = event.kind == PeerEventKind::FetchFrozen});
+                                                                      .frozen = event.kind == PeerEventKind::FetchFrozen,
+                                                                      .state_skipped = event.state_skipped});
                 break;
         }
     }
@@ -1450,7 +1456,8 @@ static PeerFetchView FetchView(const tokenspeed::PeerFetchOperation& fetch) {
                                     .destinations = ToView(fetch.destinations),
                                     .checkpoint = ToRustVec(fetch.checkpoint),
                                     .prefix_hashes = ToRustStrings(fetch.prefix_hashes),
-                                    .tokens = ToRustVec(fetch.tokens)};
+                                    .tokens = ToRustVec(fetch.tokens),
+                                    .defer_state = fetch.defer_state};
 }
 
 bool release_peer_pin(const std::shared_ptr<tokenspeed::PeerPinRelease>& handle) { return handle && handle->Release(); }
@@ -1466,6 +1473,10 @@ rust::Vec<PeerFetchView> reserve_peer_host(tokenspeed::Scheduler& scheduler, con
     rust::Vec<PeerFetchView> out;
     if (auto fetch = scheduler.ReservePeerHost(FromView(lease), tokens, retry)) out.push_back(FetchView(*fetch));
     return out;
+}
+
+std::uint8_t peer_host_storage_status(tokenspeed::Scheduler& scheduler, rust::Str request_id, const PeerLeaseView& lease) {
+    return scheduler.PeerHostStorageStatus(std::string(request_id), FromView(lease));
 }
 
 bool pin_peer_offer(tokenspeed::Scheduler& scheduler, const PeerEventView& event, std::int64_t now_us) {

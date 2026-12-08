@@ -1640,6 +1640,82 @@ TEST(PeerStorageSchedulerTest, HostStorageExtendsCompletePeerPrefixAndKeepsItOnR
     }
 }
 
+TEST(PeerStorageSchedulerTest, DeferredStatePublishesOnlyAfterBothSourcesRetire) {
+    for (const int scenario : {0, 1, 2, 3}) {
+        const bool read_succeeds = scenario != 0;
+        const bool expires_before_release_ack = scenario == 2;
+        const bool clears_before_release_ack = scenario == 3;
+        SCOPED_TRACE(scenario);
+        auto config = HostStorageConfigFor(true);
+        config.peer_config->versioned_shards = true;
+        Scheduler reader{config};
+        Send(reader, cache::StorageTick{0, true, true, {0, 0, 0}});
+        Send(reader, cache::PeerTick{0});
+        const auto tokens = MakeAlignedTokens(6, kP);
+        reader.SubmitRequests({RequestSpec{.request_id = "r", .peer_holder = "holder", .tokens = tokens}});
+        Plan(reader);
+        const auto lookups = reader.TakePeerLookups();
+        ASSERT_EQ(lookups.size(), 1u);
+        const auto lease = lookups.front().lease;
+        Send(reader, cache::PeerLookupAnswered{.lease = lease, .num_tokens = 4});
+        const auto landing = Plan(reader);
+        ASSERT_EQ(landing.peer_fetches.size(), 1u);
+        ASSERT_TRUE(landing.peer_fetches.front().defer_state);
+        EXPECT_EQ(reader.PeerHostStorageStatus("r", lease), 0);
+        Send(reader, cache::PeerHistoryReady{.request_id = "r", .lease = lease});
+        std::optional<StorageGetOperation> get;
+        for (int batch = 0; batch < 16 && !get; ++batch) {
+            const auto plan = Plan(reader);
+            EXPECT_TRUE(PrefillRows(plan).empty());
+            for (const auto& operation : plan.Operations()) {
+                const auto* cache = std::get_if<CacheOperation>(&operation);
+                if (!cache) continue;
+                const auto* storage = std::get_if<StorageOperation>(cache);
+                if (!storage) continue;
+                if (const auto* query = std::get_if<StorageQueryOperation>(storage)) {
+                    Send(reader, cache::StorageDone{query->op_id, std::vector<std::uint8_t>(query->keys.size(), 1),
+                                                    true, std::vector<std::uint8_t>(query->keys.size(), 0)});
+                } else if (const auto* read = std::get_if<StorageGetOperation>(storage))
+                    get = *read;
+            }
+        }
+        ASSERT_TRUE(get);
+        const auto hashes = reader.PrefixHashesForTokens(tokens);
+        for (const auto& key : get->keys) {
+            if (key.group_id == 0) EXPECT_NE(key.content_hash.ToString(), hashes.front());
+            if (key.group_id == 2) EXPECT_NE(key.content_hash.ToString(), hashes[1]);
+        }
+        Send(reader, cache::StorageDone{get->op_id, std::vector<std::uint8_t>(get->keys.size(), read_succeeds), true,
+                                        std::vector<std::uint8_t>(get->keys.size(), 0)});
+        EXPECT_TRUE(PrefillRows(Plan(reader)).empty());
+        EXPECT_EQ(reader.GetLocalPrefixTokens(tokens, 10), 0) << "neither private source is published yet";
+        EXPECT_EQ(reader.PeerHostStorageStatus("r", lease), read_succeeds ? 1 : 2);
+        if (expires_before_release_ack) {
+            Send(reader, cache::StorageTick{1000, true, true, {0, 0, 0}});
+            EXPECT_TRUE(PrefillRows(Plan(reader)).empty());
+        }
+        if (clears_before_release_ack) {
+            reader.CancelStorageForClear();
+            EXPECT_EQ(reader.PeerHostStorageStatus("r", lease), 3);
+        }
+        Send(reader, cache::PeerFetchDone{.request_id = "r",
+                                          .num_tokens = clears_before_release_ack ? 0 : 4,
+                                          .lease = lease,
+                                          .state_skipped = read_succeeds && !clears_before_release_ack});
+        const auto resumed = Plan(reader);
+        EXPECT_EQ(PrefillRows(resumed),
+                  (std::vector<std::pair<std::string, std::int32_t>>{
+                      {"r", (expires_before_release_ack || clears_before_release_ack)
+                                ? 0
+                                : (read_succeeds ? static_cast<std::int32_t>(tokens.size()) - 1 : 4)}}));
+        for (const auto id : CacheOpIds<LoadBackBatch>(resumed)) Send(reader, cache::LoadBackDone{.op_id = id});
+        Send(reader, forward::Abort{.request_id = "r"});
+        Plan(reader);
+        EXPECT_EQ(reader.GetStorageStats().operations, 0u);
+        EXPECT_EQ(reader.GetPeerStats().landing_requests, 0u);
+    }
+}
+
 TEST(PeerStorageSchedulerTest, DirectRestoreUsesPeerAdmissionAndNeverAllocatesHostGetDestinations) {
     for (const bool hit : {false, true}) {
         Scheduler reader{DirectStorageConfigFor()};

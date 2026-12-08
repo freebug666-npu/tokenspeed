@@ -56,6 +56,10 @@ struct PromptPrefix {
     PreparedPrefixKeys prepared_keys;
     // Bounded request-local remote hints; no global tail-table mutation.
     std::span<const std::int32_t> shared_prefix_tokens;
+    // Retired Peer history held privately by this request. Storage may use it
+    // to plan its complement, but ordinary prefix probes must not see it.
+    std::span<const CacheKey> held_host_keys;
+    std::int32_t storage_floor_tokens{0};
 };
 
 struct PrefixProbe {

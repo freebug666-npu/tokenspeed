@@ -10,15 +10,24 @@ client stages payloads in registered Host memory, while an independent compact
 index in the Mooncake repository resolves keys to rolling 3FS segments. No
 Provider/Replica/DRAM management is needed for that index.
 
-With Peer Host landings, a request first restores a complete hot checkpoint
-through the existing Peer protocol. Only after its transfers retire and all
-groups are published does the ordinary Host L3 matcher query the missing
-suffix. This composes Peer and 3FS without treating an unpinned offer as local
-data. The Peer Ready hold remains pinned while the L3 read runs and becomes
-the base hold when a longer restore succeeds. A failed L3 read leaves the
-complete Peer prefix available for ordinary admission. For this path both
-sources land in Host and admission uses the existing H2D copies; the two
-reads of one request are sequential, while different requests remain async.
+With versioned Peer Host landings, a shorter hot checkpoint can defer its
+State transfer when Host L3 may extend it. The ordinary Peer protocol pins the
+complete source checkpoint, reads only its history, and retains that pin while
+the existing L3 matcher queries and reads the complement. Retired Peer history
+is request-private: it helps storage matching and consumes its original Host
+reservation, but is neither globally published nor an admission candidate.
+The L3 GET is private too. After every owner agrees on a longer complete
+checkpoint, the Peer State is omitted. If L3 cannot supply one, every owner
+reads the shorter State under the same retained source pin. Publication and
+admission wait for the final Peer release acknowledgement and proven native
+retirement. Cancelling releases request ownership without recycling in-flight
+destinations. No Master dependency graph or new native I/O path is needed.
+
+Landings that cannot defer State, including non-versioned transfers and those
+extending an existing Ready hold, keep the ordinary complete-checkpoint path.
+For both paths Peer and storage land in Host and admission uses the existing
+H2D copies; one request's source reads are sequential, while different requests
+remain asynchronous. A private GET failure never publishes a partial checkpoint.
 Device Peer plus Host L3 is still rejected; this does not enable 3FS Direct L3.
 For PD Prefill requests carrying a Peer hint, Host L3 preparation waits until
 bootstrap permits Peer lookup and that lookup has resolved. Otherwise an early

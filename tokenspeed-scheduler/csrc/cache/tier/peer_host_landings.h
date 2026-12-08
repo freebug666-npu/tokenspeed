@@ -65,6 +65,11 @@ public:
     bool ContainsRequest(const std::string& rid) const { return by_request_.contains(rid); }
     bool Completed(std::uint64_t id) const;
     const std::vector<CacheBlockRef>& Blocks(std::uint64_t id) const { return landings_.at(id).host_blocks; }
+    bool DeferState(std::uint64_t id);
+    std::vector<CacheKey> HistoryKeys(std::uint64_t id) const;
+    std::int32_t EndTokens(std::uint64_t id) const { return landings_.at(id).end_tokens; }
+    bool KeepsState(std::uint64_t id) const { return landings_.at(id).keep_state; }
+    void UseLongCheckpoint(std::uint64_t id) { landings_.at(id).keep_state = false; }
     // The runtime ended `request_id`'s landing at `num_tokens`: at its end,
     // every member read every page under a pin the holder vouched for, and
     // the pages are published. Returns the tokens landed past the local hit,
@@ -93,6 +98,7 @@ private:
         std::optional<TailPublication> tail;
         bool detached{false};
         bool completed{false};
+        bool keep_state{true};
         CacheCoordinator::RecoveryMetadata recovery_metadata;
     };
 
