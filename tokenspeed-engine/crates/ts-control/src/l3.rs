@@ -326,7 +326,10 @@ impl Tier {
             executor,
             agreement: L3::new(StorageLimits {
                 max_operations: config.max_operations,
-                max_keys_per_operation: config.max_keys_per_operation,
+                max_keys_per_operation: config
+                    .max_keys_per_operation
+                    .max(config.max_get_keys)
+                    .max(65536),
             }),
         }
     }
@@ -349,6 +352,33 @@ impl Tier {
                         .collect()
                 };
                 let operation = match op.kind {
+                    StorageOpKind::Query if op.prefix_query => Operation::QueryPrefix {
+                        op_id: op.op_id,
+                        keys: keys(),
+                        query: ts_l3::prefix::PrefixQuery {
+                            history: op
+                                .history
+                                .iter()
+                                .map(|x| ts_l3::prefix::HistoryDependency {
+                                    before_tokens: x.before_tokens as u32,
+                                    end_tokens: x.end_tokens as u32,
+                                    key_index: x.key_index as usize,
+                                })
+                                .collect(),
+                            checkpoints: op
+                                .checkpoints
+                                .iter()
+                                .map(|x| ts_l3::prefix::CheckpointDependency {
+                                    tokens: x.tokens as u32,
+                                    key_indices: x
+                                        .key_indices
+                                        .iter()
+                                        .map(|&i| i as usize)
+                                        .collect(),
+                                })
+                                .collect(),
+                        },
+                    },
                     StorageOpKind::Query => Operation::Query {
                         op_id: op.op_id,
                         keys: keys(),
@@ -619,6 +649,7 @@ mod tests {
             ExecutorConfig {
                 max_operations: 1,
                 max_keys_per_operation: 1,
+                max_get_keys: 1,
                 query_workers: 1,
                 read_workers: 1,
                 write_workers: 1,

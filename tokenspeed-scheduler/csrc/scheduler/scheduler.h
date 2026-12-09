@@ -234,6 +234,11 @@ public:
                (disk_transfers_ && disk_transfers_->HasProgressPending()) ||
                (peer_host_landings_ && peer_host_landings_->HasProgressPending());
     }
+    // The ordinary storage permission also gates cooperative progress during
+    // a forward wait. Pauses and memory transitions must not start new reads.
+    bool StorageReadsCanProgress() const {
+        return storage_allowed_ && storage_transfers_ && storage_transfers_->HasRequestReadsInFlight();
+    }
     std::size_t StorageBlockingQuarantined() const {
         return storage_transfers_ ? storage_transfers_->NumBlockingQuarantined() : 0;
     }

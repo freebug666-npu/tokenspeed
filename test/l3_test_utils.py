@@ -45,6 +45,7 @@ class StorageOp:
     kind: object
     keys: list[tuple[int, str, int]]
     host_blocks: list[int]
+    prefix_query: object | None = None
 
 
 def start_l3_executor(
@@ -56,19 +57,23 @@ def start_l3_executor(
     tp_rank: int,
     deployment_id: str,
     mooncake,
+    hf3fs=None,
 ):
     """The engine host's L3 executor over ``host_buffer``, a CPU uint8
     tensor of whole LCM blocks the caller keeps until the executor closes.
 
     ``groups`` are ``(packing, block_bytes, shard_count)`` per cache group;
     ``mooncake`` is a ``MooncakeStoreSettings``, or None for the process's
-    in-memory store. Objects are named under ``deployment_id`` at weight
+    in-memory store. Optional ``hf3fs`` selects native 3FS instead. Objects
+    are named under ``deployment_id`` at weight
     version ``v1``.
     """
     from tokenspeed_engine import L3Executor
 
     from tokenspeed.runtime.cache.l3.config import L3Settings, StorageRuntimeConfig
 
+    if mooncake is not None and hf3fs is not None:
+        raise ValueError("Choose one L3 backend")
     num_lcm_blocks = host_buffer.numel() // lcm_block_bytes
     return L3Executor(
         L3Settings(
@@ -88,8 +93,13 @@ def start_l3_executor(
             num_lcm_blocks=num_lcm_blocks,
             owner_rank=owner_rank,
             tp_rank=tp_rank,
-            backend="memory" if mooncake is None else "mooncake",
+            backend=(
+                "hf3fs"
+                if hf3fs is not None
+                else "memory" if mooncake is None else "mooncake"
+            ),
             mooncake=mooncake,
+            hf3fs=hf3fs,
         )
     )
 

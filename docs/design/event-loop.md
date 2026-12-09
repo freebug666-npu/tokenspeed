@@ -88,6 +88,24 @@ a draft. Hooks own their synchronization, must run in the same order on every
 rank, and propagate failures to startup. Registration joins the plugin loader's
 normal recording and rollback.
 
+Before the ordinary dispatch's output fence blocks a commit, attached L3
+QUERY/GET operations may advance on the control thread. A nonblocking query
+reads the same output fence the commit will synchronize; readiness is agreed
+within the scheduler replica, including pipeline stages. While it is not ready,
+that replica polls and agrees storage completions, advances cache feedback and
+submits cache-only plans with forwards disabled. Device cache work remains in
+the forward queue behind already dispatched work. It neither receives new
+requests, commits a forward early nor changes the configured in-flight depth.
+Only the final dispatch fence uses this progress window, after its plan was
+queued; earlier grammar, pause and idle-padding commits retain their ordering.
+
+This window uses replica collectives only. Other attention-DP replicas may
+already be waiting at the next outer round; no new DP collective is inserted.
+An idle replica with no local forward still relies on the ordinary round's
+progress. Paused storage, detached, completed, quarantined and old-generation
+reads do not open this window. PUT alone does not open it either. With no
+attached read, the fast path performs no extra device query or collective.
+
 The host reads its tokenizer and preserves safetensors shapes from the selected
 files while loading weights, before this boundary. Dummy/config-only startup
 snapshots already-local safetensors headers if present, without downloading a

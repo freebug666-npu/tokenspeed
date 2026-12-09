@@ -1646,6 +1646,7 @@ mod tests {
                 ts_l3::ExecutorConfig {
                     max_operations: 4,
                     max_keys_per_operation: 16,
+                    max_get_keys: 16,
                     query_workers: 1,
                     read_workers: 1,
                     write_workers: 1,

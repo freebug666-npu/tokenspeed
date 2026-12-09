@@ -147,6 +147,7 @@ impl Settings {
         let config = ExecutorConfig {
             max_operations: scheduler.getattr("max_operations")?.extract()?,
             max_keys_per_operation: scheduler.getattr("max_keys_per_operation")?.extract()?,
+            max_get_keys: scheduler.getattr("max_host_blocks")?.extract()?,
             query_workers: runtime.getattr("query_workers")?.extract()?,
             read_workers: runtime.getattr("read_workers")?.extract()?,
             write_workers: runtime.getattr("write_workers")?.extract()?,

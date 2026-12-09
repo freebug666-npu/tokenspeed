@@ -329,6 +329,8 @@ type PrefillRow = (usize, String, i32);
 /// `ack_polls` polls later, and never while `ack_gate` is closed.
 #[derive(Default)]
 struct FakeDevice {
+    forward_gate: Option<Arc<Gate>>,
+    readiness_checks: Arc<AtomicUsize>,
     /// Metadata replies must precede the next device dispatch.
     required_demote_ack: Option<Arc<Mutex<Vec<ControlOutput>>>>,
     /// Exported gauges checked against the actual dispatch.
@@ -1100,7 +1102,18 @@ impl DataPlane for FakeDevice {
         Ok(Some(result))
     }
 
+    fn forward_ready(&mut self, _pending: &Self::Pending) -> Result<bool, DataPlaneError> {
+        self.readiness_checks.fetch_add(1, Ordering::SeqCst);
+        Ok(self
+            .forward_gate
+            .as_ref()
+            .is_none_or(|gate| *gate.open.lock().unwrap()))
+    }
+
     fn complete(&mut self, pending: ForwardResult) -> Result<ForwardResult, DataPlaneError> {
+        if let Some(gate) = &self.forward_gate {
+            gate.pass();
+        }
         *self.commits.lock().unwrap() += 1;
         Ok(pending)
     }
@@ -1578,6 +1591,7 @@ fn l3_executor(
         ExecutorConfig {
             max_operations: 8,
             max_keys_per_operation: 8,
+            max_get_keys: 8,
             query_workers: 1,
             read_workers: 1,
             write_workers: 1,
@@ -1726,6 +1740,8 @@ fn cancelling_a_running_put_does_not_turn_unknown_source_retirement_into_safety(
 
 /// What a test reads back from one rank.
 struct Rank {
+    forward_gate: Option<Arc<Gate>>,
+    readiness_checks: Arc<AtomicUsize>,
     thread: Option<thread::JoinHandle<()>>,
     scheduler: Arc<Mutex<Option<SharedScheduler>>>,
     released: Arc<Mutex<Vec<(String, i32)>>>,
@@ -1886,6 +1902,9 @@ impl Drop for Engine {
         // A store query still waiting would hold its executor's close.
         for rank in &self.ranks {
             rank.storage_gate.open();
+            if let Some(gate) = &rank.forward_gate {
+                gate.open();
+            }
         }
         for rank in &mut self.ranks {
             if let Some(thread) = rank.thread.take() {
@@ -1939,6 +1958,8 @@ struct Pd {
 /// What an engine runs with beyond its layout, depth and cache tiers.
 #[derive(Default, Clone)]
 struct Setup {
+    /// A device completion fence, independent of storage worker progress.
+    forward_gate: Option<Arc<Gate>>,
     /// A separate metrics directory for each rank.
     metrics_dir: Option<PathBuf>,
     /// Resident slots; decode can hold more requests than it forwards.
@@ -2344,6 +2365,7 @@ fn run_rank<F: Frontend>(
 fn fake_device(layout: Layout, rank: usize, setup: &Setup) -> FakeDevice {
     let (world, _, _) = layout.sizes();
     FakeDevice {
+        forward_gate: setup.forward_gate.clone(),
         epd_available_rows: setup.epd_available_rows,
         metrics_dir: setup
             .metrics_dir
@@ -2435,6 +2457,8 @@ async fn start_ranks_with(
                     .or_else(|| setup.l3_store.clone()),
             });
             let handle = Rank {
+                forward_gate: device.forward_gate.clone(),
+                readiness_checks: device.readiness_checks.clone(),
                 thread: None,
                 scheduler: Arc::default(),
                 released: device.released.clone(),
@@ -4008,12 +4032,102 @@ async fn an_l3_get_admits_the_prefix_every_owner_landed() {
     .await;
     assert_eq!(tokens(&chunks[0]), [1000, 1001, 1002, 1003]);
     assert_eq!(chunks[0].last().unwrap().cached_tokens, 32);
-    // The first query probes one Full key, then the second confirms the suffix.
-    assert_eq!(engine.storage_queries(), 2);
+    // The complete dependency set fits one bounded metadata operation.
+    assert_eq!(engine.storage_queries(), 1);
     assert_eq!(engine.storage_gets(), 1);
     assert!(engine.cache_ops(CacheOpKind::LoadBack) > 0);
     engine.settle().await;
     assert_eq!(engine.released_on(1), engine.released_on(0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn request_storage_get_progresses_before_a_running_forward_completes() {
+    for layout in [
+        Layout::Single,
+        Layout::Tp(2),
+        Layout::TpKvp(2, 2),
+        Layout::Pp(2),
+        Layout::TpDp { tp: 2, dp: 2 },
+    ] {
+        let forward_gate = Gate::closed();
+        let engine = start_ranks_with(
+            layout,
+            0,
+            Tiers::L3,
+            Setup {
+                forward_gate: Some(forward_gate.clone()),
+                l3_held_queries: true,
+                ..Setup::default()
+            },
+        )
+        .await;
+        let ids: Vec<i32> = (1..=65).collect();
+        let waiting = engine
+            .client
+            .generate(routed_prompt("storage-waiting", &ids, Some(0)))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while engine.storage_queries() == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("query must start before the forward");
+        // One token has no cacheable page and does not start another query.
+        let running = engine
+            .client
+            .generate(routed_prompt("running", &[987], Some(0)))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !engine.ranks[0]
+                .plans
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, ids, _)| ids.iter().any(|id| id == "running"))
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("unrelated forward must launch");
+        for rank in &engine.ranks {
+            rank.storage_gate.open();
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while engine.storage_gets() == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("QUERY -> GET must advance while the device fence is closed");
+        assert!(!*forward_gate.open.lock().unwrap());
+        assert!(engine.released().is_empty());
+        assert!(engine.ranks[0]
+            .plans
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, ids, _)| !ids.iter().any(|id| id == "storage-waiting")));
+        forward_gate.open();
+        let running = collect(running).await;
+        let waiting = collect(waiting).await;
+        assert!(!running.is_empty());
+        assert_eq!(waiting.last().unwrap().cached_tokens, 64);
+        engine.settle().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ordinary_forwards_do_not_poll_device_readiness() {
+    for tiers in [Tiers::DeviceOnly, Tiers::HostL2, Tiers::L3] {
+        let engine = start_engine_with(0, tiers).await;
+        let output = run(&engine.client, request("ordinary", 20, budget(4))).await;
+        assert_eq!(tokens(&output), [1000, 1001, 1002, 1003]);
+        assert_eq!(engine.ranks[0].readiness_checks.load(Ordering::SeqCst), 0);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -10076,8 +10190,8 @@ fn a_profile_keeps_the_rounds_that_only_advance_storage() {
     );
     let recording = profile::stop();
     outcome.unwrap();
-    // Cold Full-key probe plus the remaining prefix; one data read follows.
-    assert_eq!((*queries.lock().unwrap(), *gets.lock().unwrap()), (2, 1));
+    // One bounded prefix query and one data read, with the same profile spans.
+    assert_eq!((*queries.lock().unwrap(), *gets.lock().unwrap()), (1, 1));
 
     let notes = notes.lock().unwrap();
     let opened = notes.opened.expect("the store held the query");

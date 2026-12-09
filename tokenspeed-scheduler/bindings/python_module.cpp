@@ -612,8 +612,19 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         return keys;
     };
 
+    nb::class_<tokenspeed::StorageHistoryDependency>(cache, "StorageHistoryDependency")
+        .def_ro("before_tokens", &tokenspeed::StorageHistoryDependency::before_tokens)
+        .def_ro("end_tokens", &tokenspeed::StorageHistoryDependency::end_tokens)
+        .def_ro("key_index", &tokenspeed::StorageHistoryDependency::key_index);
+    nb::class_<tokenspeed::StorageCheckpointDependency>(cache, "StorageCheckpointDependency")
+        .def_ro("tokens", &tokenspeed::StorageCheckpointDependency::tokens)
+        .def_ro("key_indices", &tokenspeed::StorageCheckpointDependency::key_indices);
+    nb::class_<tokenspeed::StoragePrefixQuery>(cache, "StoragePrefixQuery")
+        .def_ro("history", &tokenspeed::StoragePrefixQuery::history)
+        .def_ro("checkpoints", &tokenspeed::StoragePrefixQuery::checkpoints);
     nb::class_<tokenspeed::StorageQueryOperation>(cache, "StorageQueryOp")
         .def_ro("op_id", &tokenspeed::StorageQueryOperation::op_id)
+        .def_ro("prefix_query", &tokenspeed::StorageQueryOperation::prefix_query)
         .def_prop_ro("kind",
                      [](const tokenspeed::StorageQueryOperation&) { return tokenspeed::StorageQueryOperation::kKind; })
         .def_prop_ro("keys",

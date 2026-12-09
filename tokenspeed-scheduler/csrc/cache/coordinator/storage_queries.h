@@ -39,6 +39,7 @@
 #include "cache/coordinator/prefix_prober.h"
 #include "cache/core/cache_block_ref.h"
 #include "cache/core/cache_types.h"
+#include "cache/tier/storage.h"
 
 namespace tokenspeed {
 
@@ -63,6 +64,7 @@ struct StorageQuery {
     // boundary. Request-local query planning, not persistent metadata.
     std::vector<std::int32_t> key_boundaries;
     std::int32_t max_tokens{0};
+    std::optional<StoragePrefixQuery> prefix_query;
 };
 
 // Request-local observations, never Master metadata or published cache hits.
@@ -118,7 +120,10 @@ public:
     // needs that the Host lacks, while they fit in max_keys. max_tokens is the
     // longest boundary the returned keys complete (the local hit when none).
     StorageQuery MissingStorageKeys(const PromptPrefix& prompt, std::size_t max_keys) const;
-    // Probe each group's first required Full block before larger batches.
+    // Linear inventory of all legal recovery boundaries. Its size is separate
+    // from the per-operation key budget enforced by NextQueryBatch.
+    StorageQuery QueryInventory(const PromptPrefix& prompt) const;
+    // Fill a bounded batch with required history and endpoint dependencies.
     // Re-match after every result so a history gap removes later work, while
     // State/window misses can still select an earlier legal checkpoint.
     StorageQueryBatch NextQueryBatch(const PromptPrefix& prompt, StorageQueryProgress& progress,
@@ -142,6 +147,10 @@ public:
     // (warm Host hits counted). Empty when no boundary fits.
     StorageReservation ReserveStoragePrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
                                             std::size_t max_blocks);
+    // Retry only a temporary storage-credit shortage, never physical allocation
+    // failure or a checkpoint exceeding the absolute per-request limit.
+    StorageReservation ReserveStoragePrefixWithRetry(const PromptPrefix& prompt, std::span<const CacheKey> hits,
+                                                     std::size_t available, std::size_t limit, bool& retry);
     // Longest boundary that `hits` (with Device and Host) can resume under the
     // Host-suffix rule, without allocating blocks or spending Host credits.
     std::int32_t ResumableStorageTokens(const PromptPrefix& prompt, std::span<const CacheKey> hits) const;
@@ -170,7 +179,7 @@ private:
                                                                 std::span<const StoragePrefixObject> inventory) const;
     StorageReservation reserveStoragePrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
                                             std::size_t available, std::size_t limit, bool* exact_retry,
-                                            const BlockPool* source_pool);
+                                            bool* credit_retry, const BlockPool* source_pool);
     // The complete dependency set selected by a matcher, with each key's
     // absolute logical block index (including holes before an SWA window);
     // floor_tokens is the tier's floor, where a token-spanned group's hits

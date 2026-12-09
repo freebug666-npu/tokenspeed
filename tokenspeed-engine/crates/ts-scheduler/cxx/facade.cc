@@ -791,6 +791,7 @@ bool defers_decode_state(const tokenspeed::Scheduler& scheduler) { return schedu
 bool storage_pending(const tokenspeed::Scheduler& scheduler) { return scheduler.StoragePending(); }
 bool storage_current_pending(const tokenspeed::Scheduler& scheduler) { return scheduler.StorageCurrentPending(); }
 bool storage_progress_pending(const tokenspeed::Scheduler& scheduler) { return scheduler.StorageProgressPending(); }
+bool storage_reads_can_progress(const tokenspeed::Scheduler& scheduler) { return scheduler.StorageReadsCanProgress(); }
 std::size_t storage_blocking_quarantined(const tokenspeed::Scheduler& scheduler) {
     return scheduler.StorageBlockingQuarantined();
 }
@@ -1276,8 +1277,21 @@ rust::Vec<StorageOpView> plan_storage_ops(const tokenspeed::ExecutionPlan& plan)
                     out.push_back(StorageOpView{
                         .kind = StorageOpKind::Cancel, .op_id = op.op_id, .keys = {}, .host_blocks = {}});
                 } else if constexpr (std::is_same_v<Op, tokenspeed::StorageQueryOperation>) {
-                    out.push_back(StorageOpView{
-                        .kind = StorageOpKind::Query, .op_id = op.op_id, .keys = keys(op.keys), .host_blocks = {}});
+                    StorageOpView view{.kind = StorageOpKind::Query,
+                                       .op_id = op.op_id,
+                                       .keys = keys(op.keys),
+                                       .host_blocks = {},
+                                       .prefix_query = op.prefix_query.has_value()};
+                    if (op.prefix_query) {
+                        for (const auto& item : op.prefix_query->history)
+                            view.history.push_back(StorageHistoryView{item.before_tokens, item.end_tokens, item.key_index});
+                        for (const auto& item : op.prefix_query->checkpoints) {
+                            rust::Vec<std::uint32_t> indices;
+                            for (auto index : item.key_indices) indices.push_back(index);
+                            view.checkpoints.push_back(StorageCheckpointView{item.tokens, std::move(indices)});
+                        }
+                    }
+                    out.push_back(std::move(view));
                 } else {
                     const StorageOpKind kind = std::is_same_v<Op, tokenspeed::StorageGetOperation>
                                                    ? StorageOpKind::Get

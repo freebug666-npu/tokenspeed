@@ -475,6 +475,10 @@ class _LandedCopy:
 
     def __init__(self) -> None:
         self.waits = 0
+        self.ready = True
+
+    def query(self) -> bool:
+        return self.ready
 
     def synchronize(self) -> None:
         self.waits += 1
@@ -661,7 +665,14 @@ def test_the_data_plane_runs_a_plan_with_the_admitted_requests(
     )
 
     assert pending is not None
+    pending.results.copy_event.ready = False
+    assert not plane.forward_ready(pending)
+    assert pending.results.copy_event.waits == 0
+    pending.results.copy_event.ready = True
+    assert plane.forward_ready(pending)
+    assert pending.results.copy_event.waits == 0
     completed = plane.complete(pending)
+    assert pending.results.copy_event.waits == 1
     assert completed[2].tolist() == [-0.5]
     # The stand-in executor reports no request ends.
     assert completed[:2] + completed[3:] == (

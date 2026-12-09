@@ -394,6 +394,37 @@ impl UsrBioStore {
             maintenance: Mutex::new(Some(worker)),
         })
     }
+    fn remember_query_locations(
+        &self,
+        keys: &[String],
+        locations: Vec<Option<Location>>,
+    ) -> Result<Vec<bool>, StoreError> {
+        let now = Instant::now();
+        let mut hints = self
+            .query_locations
+            .lock()
+            .map_err(|_| StoreError("3FS hint lock poisoned".into()))?;
+        if hints.len().saturating_add(keys.len()) > 65536 {
+            hints.retain(|_, (expires, _)| *expires > now);
+        }
+        for (key, location) in keys.iter().zip(&locations) {
+            if let Some(location) = location {
+                if hints.len() < 65536 || hints.contains_key(key) {
+                    hints.insert(
+                        key.clone(),
+                        (
+                            now + Duration::from_millis(self.config.metadata_timeout_ms),
+                            location.clone(),
+                        ),
+                    );
+                }
+            }
+        }
+        Ok(locations
+            .into_iter()
+            .map(|location| location.is_some())
+            .collect())
+    }
     fn locations(&self, keys: &[String]) -> Result<Vec<Option<Location>>, StoreError> {
         for key in keys {
             self.index.key_namespace(key)?;
@@ -537,30 +568,29 @@ impl Store for UsrBioStore {
             );
         }
         let locations = result?;
-        let now = Instant::now();
-        let mut hints = self
-            .query_locations
-            .lock()
-            .map_err(|_| StoreError("3FS hint lock poisoned".into()))?;
-        if hints.len().saturating_add(keys.len()) > 65536 {
-            hints.retain(|_, (expires, _)| *expires > now);
+        self.remember_query_locations(keys, locations)
+    }
+    fn query_prefix(
+        &self,
+        keys: &[String],
+        query: &crate::prefix::PrefixQuery,
+    ) -> Result<Vec<Option<bool>>, StoreError> {
+        let started = Instant::now();
+        let result = self.metadata.resolve_prefix(keys, query);
+        if let Some(metrics) = self.metrics.get() {
+            metrics.observe(
+                "query",
+                "metadata_lookup",
+                if result.is_ok() { "ok" } else { "error" },
+                started.elapsed().as_secs_f64(),
+            );
         }
-        for (key, location) in keys.iter().zip(&locations) {
-            if let Some(location) = location {
-                if hints.len() < 65536 || hints.contains_key(key) {
-                    hints.insert(
-                        key.clone(),
-                        (
-                            now + Duration::from_millis(self.config.metadata_timeout_ms),
-                            location.clone(),
-                        ),
-                    );
-                }
-            }
-        }
-        Ok(locations
+        let (locations, examined) = result?;
+        let flags = self.remember_query_locations(keys, locations)?;
+        Ok(flags
             .into_iter()
-            .map(|location| location.is_some())
+            .zip(examined)
+            .map(|(hit, checked)| checked.then_some(hit))
             .collect())
     }
     fn batch_put_from(
@@ -572,7 +602,19 @@ impl Store for UsrBioStore {
         if keys.len() != ranges.len() {
             return Err(StoreError("ragged 3FS put".into()));
         }
-        let mut success = self.batch_exists(keys)?;
+        // Deduplication does not prepare a GET. Keep its locations out of the
+        // bounded query-to-read hints and attribute its latency to writes.
+        let started = Instant::now();
+        let locations = self.locations(keys);
+        if let Some(metrics) = self.metrics.get() {
+            metrics.observe(
+                "put",
+                "metadata_lookup",
+                if locations.is_ok() { "ok" } else { "error" },
+                started.elapsed().as_secs_f64(),
+            );
+        }
+        let mut success: Vec<bool> = locations?.iter().map(Option::is_some).collect();
         let mut streams: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
         for (i, (key, range)) in keys.iter().zip(ranges).enumerate() {
             host.address(*range);
@@ -583,10 +625,19 @@ impl Store for UsrBioStore {
                 streams.entry(self.stream(key)?).or_default().push(i);
             }
         }
+        let waiting_writer = Instant::now();
         let mut writer = self
             .writer
             .lock()
             .map_err(|_| StoreError("3FS writer lock poisoned".into()))?;
+        if let Some(metrics) = self.metrics.get() {
+            metrics.observe(
+                "put",
+                "ring_wait",
+                "ok",
+                waiting_writer.elapsed().as_secs_f64(),
+            );
+        }
         if !writer.ring.healthy() {
             return Err(StoreError(
                 "3FS writer quarantined after unresolved I/O".into(),
@@ -595,6 +646,7 @@ impl Store for UsrBioStore {
         for (stream, positions) in streams {
             let mut cursor = 0;
             while cursor < positions.len() {
+                let preparing = Instant::now();
                 if writer
                     .segments
                     .get(&stream)
@@ -684,7 +736,25 @@ impl Store for UsrBioStore {
                     seal_stream(&self.metadata, &mut writer, &stream)?;
                     continue;
                 }
-                let completed = writer.ring.run(host, &requests)?;
+                let prepared = Instant::now();
+                let written = writer.ring.run(host, &requests);
+                let finished = Instant::now();
+                if let Some(metrics) = self.metrics.get() {
+                    let outcome = if written.is_ok() { "ok" } else { "error" };
+                    metrics.observe(
+                        "put",
+                        "file_prepare",
+                        outcome,
+                        (prepared - preparing).as_secs_f64(),
+                    );
+                    metrics.observe(
+                        "put",
+                        "native_io",
+                        outcome,
+                        (finished - prepared).as_secs_f64(),
+                    );
+                }
+                let completed = written?;
                 drop(requests);
                 let segment = writer.segments.get_mut(&stream).expect("active stream");
                 let offset = aligned(end);
@@ -704,12 +774,21 @@ impl Store for UsrBioStore {
                 }
                 let checksum = Sha256::digest(&frame);
                 frame.extend(checksum);
+                let persisting = Instant::now();
                 segment
                     .file
                     .file
                     .write_all_at(&frame, offset as u64)
                     .map_err(failed)?;
                 segment.file.file.sync_all().map_err(failed)?;
+                if let Some(metrics) = self.metrics.get() {
+                    metrics.observe(
+                        "put",
+                        "manifest_sync",
+                        "ok",
+                        persisting.elapsed().as_secs_f64(),
+                    );
+                }
                 segment.used = offset + frame.len();
                 segment.frame = Some(offset);
                 segment.updated = Instant::now();
@@ -723,10 +802,19 @@ impl Store for UsrBioStore {
                     .zip(&completed)
                     .filter_map(|(record, ok)| ok.then_some(record))
                     .collect();
-                if let Err(error) = self
+                let publishing = Instant::now();
+                let publication = self
                     .metadata
-                    .publish(&ready, segment.id, offset, frame.len())
-                {
+                    .publish(&ready, segment.id, offset, frame.len());
+                if let Some(metrics) = self.metrics.get() {
+                    metrics.observe(
+                        "put",
+                        "metadata_publish",
+                        if publication.is_ok() { "ok" } else { "error" },
+                        publishing.elapsed().as_secs_f64(),
+                    );
+                }
+                if let Err(error) = publication {
                     writer.segments.remove(&stream);
                     return Err(error);
                 }

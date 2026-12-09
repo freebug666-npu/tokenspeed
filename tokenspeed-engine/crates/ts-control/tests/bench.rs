@@ -263,6 +263,10 @@ impl DataPlane for InstantDevice {
         }))
     }
 
+    fn forward_ready(&mut self, _pending: &Self::Pending) -> Result<bool, DataPlaneError> {
+        Ok(true)
+    }
+
     fn complete(&mut self, pending: ForwardResult) -> Result<ForwardResult, DataPlaneError> {
         Ok(pending)
     }

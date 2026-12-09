@@ -23,6 +23,8 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <chrono>
+#include <iostream>
 #include <numeric>
 #include <optional>
 #include <span>
@@ -43,8 +45,8 @@ namespace tokenspeed::test {
 namespace {
 
 struct QueryPrompt {
-    QueryPrompt(std::int32_t size, std::int32_t grain) : grain{grain}, tokens(size) {
-        std::iota(tokens.begin(), tokens.end(), 1);
+    QueryPrompt(std::int32_t size, std::int32_t grain, std::int32_t offset = 0) : grain{grain}, tokens(size) {
+        std::iota(tokens.begin(), tokens.end(), 1 + offset);
         std::vector<std::span<const std::int32_t>> pages;
         for (std::int32_t start = 0; start + grain <= size; start += grain) {
             pages.emplace_back(tokens.data() + start, grain);
@@ -1014,14 +1016,124 @@ INSTANTIATE_TEST_SUITE_P(FullStateAndWindow, StorageWarmLifetimeTest,
                                                               WarmReadStage::kDetached, WarmReadStage::kQuarantined,
                                                               WarmReadStage::kDetachBeforeQuarantine)));
 
+std::vector<CacheKey> StoredEnd(QueryCache& cache, const QueryPrompt& prompt) {
+    auto keys = cache.coordinator.Storage().QueryInventory(prompt.Prefix(prompt.tokens.size(), false)).keys;
+    const ContentHash last{prompt.hashes.back()};
+    std::erase_if(keys, [&](const CacheKey& key) { return key.group_id != 0 && key.content_hash != last; });
+    return keys;
+}
+
+StorageLease ConfirmQuery(QueryCache& cache, const std::vector<CacheKey>& keys) {
+    auto query = cache.storage.StartQuery(keys, std::vector<std::int32_t>(keys.size(), 1));
+    EXPECT_TRUE(query);
+    const auto ops = cache.storage.TakeCommands();
+    EXPECT_EQ(ops.size(), 1u);
+    cache.storage.Complete(cache::StorageDone{query.OperationId(), std::vector<std::uint8_t>(keys.size(), 1), true,
+                                              std::vector<std::uint8_t>(keys.size(), 0)});
+    return query;
+}
+
+TEST(StorageCreditRetry, KeepsConfirmedMetadataUntilAnotherReadsCreditsRetire) {
+    QueryCache cache(2, FullAndStates(2, 2, 1), 64, 6);
+    QueryPrompt a(6, 2), b(6, 2, 100);
+    const auto ah = StoredEnd(cache, a), bh = StoredEnd(cache, b);
+    ASSERT_EQ(ah.size(), 4u);
+    ASSERT_EQ(bh.size(), 4u);
+    auto first = cache.storage.StartRead(a.Prefix(6, false), ah);
+    ASSERT_TRUE(first);
+    cache.storage.TakeCommands();
+    auto query = ConfirmQuery(cache, bh);
+    const auto query_id = query.OperationId();
+    for (int i = 0; i < 3; ++i) {
+        auto blocked = cache.storage.ReadAfterQuery(query, b.Prefix(6, false), bh);
+        EXPECT_FALSE(blocked.lease);
+        EXPECT_TRUE(blocked.retry);
+        EXPECT_EQ(query.OperationId(), query_id);
+        EXPECT_EQ(cache.storage.NumHeldBlocks(), 4u);
+        EXPECT_EQ(cache.storage.NumOperations(), 2u);
+        EXPECT_TRUE(cache.storage.TakeCommands().empty()) << "neither requery nor partial GET";
+    }
+    cache.storage.Complete(cache::StorageDone{first.OperationId(), std::vector<std::uint8_t>(4, 1), true,
+                                              std::vector<std::uint8_t>(4, 0)});
+    first.reset();
+    auto read = cache.storage.ReadAfterQuery(query, b.Prefix(6, false), bh);
+    EXPECT_TRUE(read.lease);
+    EXPECT_FALSE(read.retry);
+    EXPECT_FALSE(query);
+    EXPECT_EQ(cache.storage.NumHeldBlocks(), 4u);
+    EXPECT_EQ(cache.storage.NumOperations(), 1u);
+    const auto ops = cache.storage.TakeCommands();
+    ASSERT_EQ(ops.size(), 1u);
+    EXPECT_EQ(std::get<StorageGetOperation>(ops.front()).keys.size(), 4u);
+    EXPECT_GT(read.lease.OperationId(), query_id);
+    cache.storage.Complete(cache::StorageDone{read.lease.OperationId(), std::vector<std::uint8_t>(4, 1), true,
+                                              std::vector<std::uint8_t>(4, 0)});
+    read.lease.reset();
+    EXPECT_EQ(cache.storage.NumHeldBlocks(), 0u);
+}
+
+TEST(StorageCreditRetry, ACheckpointAboveTheAbsoluteLimitDoesNotWait) {
+    QueryCache cache(2, FullAndStates(2, 2, 1), 64, 6);
+    QueryPrompt a(6, 2), b(14, 2, 100);
+    const auto ah = StoredEnd(cache, a), bh = StoredEnd(cache, b);
+    auto query = ConfirmQuery(cache, bh);
+    auto first = cache.storage.StartRead(a.Prefix(6, false), ah);
+    ASSERT_TRUE(first);
+    cache.storage.TakeCommands();
+    auto rejected = cache.storage.ReadAfterQuery(query, b.Prefix(14, false), bh);
+    EXPECT_FALSE(rejected.lease);
+    EXPECT_FALSE(rejected.retry);
+    EXPECT_EQ(cache.storage.NumHeldBlocks(), 4u);
+    EXPECT_TRUE(cache.storage.TakeCommands().empty());
+    query.reset();
+    cache.storage.Complete(cache::StorageDone{first.OperationId(), std::vector<std::uint8_t>(4, 1), true,
+                                              std::vector<std::uint8_t>(4, 0)});
+}
+
+TEST(StorageCreditRetry, PhysicalCapacityFailureDoesNotTurnIntoCreditWaiting) {
+    QueryCache cache(2, FullAndStates(2, 2, 1), 3, 6);
+    QueryPrompt prompt(6, 2);
+    const auto keys = StoredEnd(cache, prompt);
+    auto query = ConfirmQuery(cache, keys);
+    auto rejected = cache.storage.ReadAfterQuery(query, prompt.Prefix(6, false), keys);
+    EXPECT_FALSE(rejected.lease);
+    EXPECT_FALSE(rejected.retry);
+    EXPECT_EQ(cache.storage.NumHeldBlocks(), 0u);
+    EXPECT_TRUE(cache.storage.TakeCommands().empty());
+}
+
+TEST(StorageCreditRetry, QueryAndGetShareOneOperationSlotWithoutOversubscription) {
+    QueryCache cache(2, FullAndStates(2, 2, 1), 64, 6);
+    auto config = cache.storage.Config();
+    config.max_operations = 1;
+    StorageTransferManager one(cache.coordinator, config);
+    QueryPrompt prompt(6, 2);
+    const auto keys = StoredEnd(cache, prompt);
+    auto query = one.StartQuery(keys, std::vector<std::int32_t>(keys.size(), 1));
+    ASSERT_TRUE(query);
+    one.TakeCommands();
+    one.Complete(cache::StorageDone{query.OperationId(), std::vector<std::uint8_t>(keys.size(), 1), true,
+                                    std::vector<std::uint8_t>(keys.size(), 0)});
+    auto read = one.ReadAfterQuery(query, prompt.Prefix(6, false), keys);
+    EXPECT_TRUE(read.lease);
+    EXPECT_FALSE(read.retry);
+    EXPECT_FALSE(query);
+    EXPECT_EQ(one.NumOperations(), 1u);
+    const auto ops = one.TakeCommands();
+    ASSERT_EQ(ops.size(), 1u);
+    EXPECT_TRUE(std::holds_alternative<StorageGetOperation>(ops.front()));
+    one.Complete(cache::StorageDone{read.lease.OperationId(), std::vector<std::uint8_t>(keys.size(), 1), true,
+                                    std::vector<std::uint8_t>(keys.size(), 0)});
+}
+
 }  // namespace
-TEST(StorageQueryProgressTest, ColdHistoryStopsBeforeLaterPagesAndState) {
+TEST(StorageQueryProgressTest, ColdHistoryMissRetiresOneBoundedDependencyBatch) {
     QueryCache cache(4, FullAndStates(4, 4, 2), 1024);
     QueryPrompt prompt(1024, 4);
     const auto prefix = prompt.Prefix(1024, false);
     StorageQueryProgress progress{cache.coordinator.Storage().MissingStorageKeys(prefix, 2048)};
     auto first = cache.coordinator.Storage().NextQueryBatch(prefix, progress, 2048);
-    ASSERT_EQ(first.query.keys.size(), 1u);
+    ASSERT_EQ(first.query.keys.size(), 258u);
     EXPECT_EQ(first.query.keys[0].group_id, 0u);
     EXPECT_EQ(first.query.keys[0].content_hash, ContentHash{prompt.hashes[0]});
     progress.pending = std::move(first.positions);
@@ -1048,7 +1160,7 @@ TEST(StorageQueryProgressTest, HistoryGapPrunesLaterBatchesButKeepsEarlierState)
         progress.Complete(present);
     }
     EXPECT_LT(batches, 20u);
-    EXPECT_EQ(history_queries, 129u);  // one probe plus one bounded batch
+    EXPECT_EQ(history_queries, 128u);  // no duplicate first-page probe
     EXPECT_EQ(cache.coordinator.Storage().ResumableStorageTokens(prefix, progress.Hits()), 8);
     EXPECT_FALSE(cache.Restore(prefix, progress.Hits()).empty());
     EXPECT_EQ(cache.coordinator.Prober().ProbePromptPrefix(prefix).host.num_common_tokens, 8);
@@ -1091,12 +1203,90 @@ TEST(StorageQueryProgressTest, WarmHistoryUsesBatchesAndRestoresTheLongestCheckp
         progress.pending = std::move(batch.positions);
         progress.Complete(batch.query.keys);
     }
-    EXPECT_EQ(batches, 3u);  // first page, remaining history, confirmed endpoint State
+    EXPECT_EQ(batches, 1u);  // history and endpoint State share the bounded operation
     EXPECT_EQ(queried, 258u);
     EXPECT_EQ(cache.coordinator.Storage().ResumableStorageTokens(prefix, progress.Hits()), 1024);
     EXPECT_FALSE(cache.Restore(prefix, progress.Hits()).empty());
     EXPECT_EQ(cache.coordinator.Prober().ProbePromptPrefix(prefix).host.num_common_tokens, 1024);
 }
+TEST(StorageQueryProgressTest, CoalescedBatchReportsRoundTripsAcrossRequestLengths) {
+    for (const int tokens : {8192, 32768, 100096}) {
+        QueryCache cache(128, FullAndStates(128, 128, 2), 2048);
+        QueryPrompt prompt(tokens, 128);
+        const auto prefix = prompt.Prefix(tokens, false);
+        StorageQueryProgress progress{cache.coordinator.Storage().QueryInventory(prefix)};
+        std::size_t batches = 0;
+        const auto started = std::chrono::steady_clock::now();
+        while (true) {
+            auto batch = cache.coordinator.Storage().NextQueryBatch(prefix, progress, 2048);
+            if (batch.query.keys.empty()) break;
+            ++batches;
+            ASSERT_LE(batches, 8u);
+            progress.pending = std::move(batch.positions);
+            progress.Complete(batch.query.keys);
+        }
+        const auto micros =
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count();
+        std::cout << "query_replay tokens=" << tokens << " batches=" << batches << " cpu_us=" << micros << '\n';
+        EXPECT_EQ(batches, 1u);
+        EXPECT_EQ(cache.coordinator.Storage().ResumableStorageTokens(prefix, progress.Hits()), tokens);
+    }
+}
+
+TEST(StorageQueryProgressTest, InventoryDoesNotTruncateTheRecoverablePrefixToOneRpcBudget) {
+    QueryCache cache(128, FullAndStates(128, 128, 2), 2048);
+    QueryPrompt prompt(100096, 128);
+    const auto prefix = prompt.Prefix(100096, false);
+    StorageQueryProgress progress{cache.coordinator.Storage().QueryInventory(prefix)};
+    ASSERT_GT(progress.inventory.keys.size(), 2048u);
+    std::size_t batches = 0;
+    while (batches < 8) {
+        auto batch = cache.coordinator.Storage().NextQueryBatch(prefix, progress, 128);
+        if (batch.query.keys.empty()) break;
+        ++batches;
+        ASSERT_LE(batch.query.keys.size(), 128u);
+        std::vector<CacheKey> present;
+        for (const auto& key : batch.query.keys) {
+            if (key.group_id == 0 || key.content_hash == ContentHash{prompt.hashes.back()}) present.push_back(key);
+        }
+        progress.pending = std::move(batch.positions);
+        progress.Complete(present);
+    }
+    EXPECT_EQ(batches, 7u);
+    EXPECT_EQ(cache.coordinator.Storage().ResumableStorageTokens(prefix, progress.Hits()), 100096);
+}
+
+class StorageQueryBatchBudgetTest : public ::testing::TestWithParam<std::size_t> {};
+
+TEST_P(StorageQueryBatchBudgetTest, CoalescingPreservesTheLongestCompleteRecoveryAndTheKeyBudget) {
+    QueryCache cache(4, FullAndStates(4, 4, 2), 1024);
+    QueryPrompt prompt(1024, 4);
+    const auto prefix = prompt.Prefix(1024, false);
+    StorageQueryProgress progress{cache.coordinator.Storage().MissingStorageKeys(prefix, 2048)};
+    std::unordered_set<CacheKey, CacheKeyHash> queried;
+    std::size_t batches = 0;
+    for (; batches < 2048; ++batches) {
+        auto batch = cache.coordinator.Storage().NextQueryBatch(prefix, progress, GetParam());
+        if (batch.query.keys.empty()) break;
+        ASSERT_LE(batch.query.keys.size(), GetParam());
+        std::vector<CacheKey> present;
+        for (const auto& key : batch.query.keys) {
+            EXPECT_TRUE(queried.insert(key).second);
+            // History has a gap at token 516. Only State@512 is available.
+            if ((key.group_id == 0 && key.content_hash != ContentHash{prompt.hashes[128]}) ||
+                (key.group_id != 0 && key.content_hash == ContentHash{prompt.hashes[127]}))
+                present.push_back(key);
+        }
+        progress.pending = std::move(batch.positions);
+        progress.Complete(present);
+    }
+    EXPECT_LT(batches, 2048u);
+    EXPECT_EQ(cache.coordinator.Storage().ResumableStorageTokens(prefix, progress.Hits()), 512);
+    EXPECT_FALSE(cache.Restore(prefix, progress.Hits()).empty());
+}
+
+INSTANTIATE_TEST_SUITE_P(BoundedBatches, StorageQueryBatchBudgetTest, ::testing::Values(1u, 2u, 17u, 128u, 2048u));
+
 class StorageQueryEarlyStateWindowTest : public ::testing::TestWithParam<bool> {};
 
 TEST_P(StorageQueryEarlyStateWindowTest, FindsAnEarlierCheckpointOutsideTheFirstBoundedInventory) {
@@ -1294,4 +1484,79 @@ TEST(StorageDirectPrefixTest, InventoryKeepsMixedBlockOrderAndSparseStateBoundar
         }
     }
 }
+
+TEST(StorageQueryTest, OrderedInventoryPreservesBestCheckpointAcrossGapAndStateDistributions) {
+    for (const auto grain : {64, 128, 256}) {
+        QueryCache cache(grain, FullAndStates(grain, grain, 2), 128);
+        QueryPrompt request(16 * grain, grain);
+        const auto prompt = request.Prefix(16 * grain, false);
+        const auto inventory = cache.coordinator.Storage().QueryInventory(prompt);
+        ASSERT_TRUE(inventory.prefix_query);
+        for (const auto gap : {0, 1, 7, 15, 16}) {
+            std::vector<CacheKey> all_hits, ordered_hits;
+            std::vector<bool> available(inventory.keys.size()), checked(inventory.keys.size());
+            for (std::size_t i = 0; i < inventory.keys.size(); ++i) {
+                const auto& key = inventory.keys[i];
+                const auto page = inventory.key_boundaries[i] / grain;
+                available[i] = key.group_id == 0 ? page <= gap : (page + key.group_id) % 3 != 0;
+                if (available[i]) all_hits.push_back(key);
+            }
+            auto upper = inventory.max_tokens;
+            for (const auto& item : inventory.prefix_query->history) {
+                checked[item.key_index] = true;
+                if (!available[item.key_index]) {
+                    upper = item.before_tokens;
+                    break;
+                }
+            }
+            for (const auto& point : inventory.prefix_query->checkpoints) {
+                if (point.tokens > upper) continue;
+                for (const auto index : point.key_indices) {
+                    checked[index] = true;
+                    if (!available[index]) break;
+                }
+            }
+            for (std::size_t i = 0; i < available.size(); ++i)
+                if (checked[i] && available[i]) ordered_hits.push_back(inventory.keys[i]);
+            EXPECT_EQ(cache.coordinator.Storage().ResumableStorageTokens(prompt, ordered_hits),
+                      cache.coordinator.Storage().ResumableStorageTokens(prompt, all_hits));
+        }
+    }
+}
+
+TEST(StorageQueryTest, OrderedQueryUsesOneOperationWithoutHostCreditsOrPutKeyBatchLimit) {
+    QueryCache cache(128, FullAndStates(128, 128, 2), 1024);
+    QueryPrompt request(100096, 128);
+    auto query = cache.coordinator.Storage().QueryInventory(request.Prefix(100096, false));
+    const auto count = query.keys.size();
+    ASSERT_GT(count, 256u);
+    auto lease = cache.storage.StartPrefixQuery(std::move(query));
+    ASSERT_TRUE(lease);
+    const auto commands = cache.storage.TakeCommands();
+    ASSERT_EQ(commands.size(), 1u);
+    const auto& operation = std::get<StorageQueryOperation>(commands[0]);
+    EXPECT_EQ(operation.keys.size(), count);
+    ASSERT_TRUE(operation.prefix_query);
+    EXPECT_EQ(cache.storage.NumHeldBlocks(), 0u);
+}
+
+TEST(StorageQueryTest, OrderedInventoryPreparationAtLongRequestSizes) {
+    for (const auto length : {16384, 100096, 500096, 1000064}) {
+        QueryCache cache(128, FullAndStates(128, 128, 2), 128);
+        QueryPrompt request(length, 128);
+        std::vector<double> samples;
+        for (int repeat = 0; repeat < 12; ++repeat) {
+            const auto started = std::chrono::steady_clock::now();
+            const auto query = cache.coordinator.Storage().QueryInventory(request.Prefix(length, false));
+            samples.push_back(
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
+            ASSERT_TRUE(query.prefix_query);
+            ASSERT_EQ(query.keys.size(), static_cast<std::size_t>(length / 128 * 3));
+        }
+        std::ranges::sort(samples);
+        std::cout << "ORDERED_PREP tokens=" << length << " p50_ms=" << samples[6] << " p95_ms=" << samples[11]
+                  << std::endl;
+    }
+}
+
 }  // namespace tokenspeed::test

@@ -147,6 +147,10 @@ class RoundFence:
     graph: torch.cuda.CUDAGraph
     prefix_ready: torch.cuda.Event
 
+    def query(self) -> bool:
+        """Query the same completion fence that synchronize waits for."""
+        return self.done.query()
+
     def synchronize(self) -> None:
         self.done.synchronize()
 

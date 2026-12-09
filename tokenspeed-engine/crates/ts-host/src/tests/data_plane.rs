@@ -219,6 +219,7 @@ class Plane:
         self.unblock = threading.Event()
         self.failing = False
         self.completion_failing = False
+        self.copy_ready = False
         self.cumulative_probs = None
 
     def note(self, name):
@@ -245,6 +246,10 @@ class Plane:
         if self.failing:
             raise RuntimeError("the launch failed")
         return token
+
+    def forward_ready(self, launched):
+        self.note("forward_ready")
+        return self.copy_ready
 
     def complete(self, launched):
         self.note("complete")
@@ -433,6 +438,26 @@ fn completion_keeps_the_selected_tokens_cumulative_probabilities() {
     assert_eq!(result.output_token_cumulative_probs, Some(vec![0.875]));
     // The device's per-row request ends ride the same result.
     assert_eq!(result.request_ends, Some(vec![0]));
+}
+
+#[test]
+fn readiness_does_not_wait_for_or_consume_a_launched_result() {
+    let (plane, mut scheduler) = plane();
+    let batch = batch();
+    let dispatch = Dispatch {
+        forward: Some(&batch),
+        ..Dispatch::default()
+    };
+    let mut data_plane = start(&plane);
+    let forward = data_plane
+        .execute(scheduler.next_execution_plan(true, false), &dispatch)
+        .unwrap()
+        .unwrap();
+    data_plane.ask(|reply| Op::Barrier { reply }).unwrap();
+    assert!(!data_plane.forward_ready(&forward).unwrap());
+    Python::attach(|py| plane.setattr(py, "copy_ready", true).unwrap());
+    assert!(data_plane.forward_ready(&forward).unwrap());
+    assert_eq!(data_plane.complete(forward).unwrap().output_tokens, [100]);
 }
 
 #[test]

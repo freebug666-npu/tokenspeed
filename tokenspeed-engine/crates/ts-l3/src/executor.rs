@@ -49,8 +49,10 @@ use crate::{
 pub struct ExecutorConfig {
     /// Operations the scheduler keeps in flight (`StorageConfig`).
     pub max_operations: usize,
-    /// Keys one operation names (`StorageConfig`).
+    /// Keys in an ordinary QUERY/PUT (`StorageConfig`).
     pub max_keys_per_operation: usize,
+    /// A complete GET's reserved Host blocks; one backend call and completion.
+    pub max_get_keys: usize,
     /// Threads running existence queries.
     pub query_workers: usize,
     /// Threads running gets.
@@ -95,6 +97,15 @@ pub enum Operation {
         op_id: u64,
         /// The keys.
         keys: Vec<StorageKey>,
+    },
+    /// Resolve history continuity and sparse checkpoint dependencies together.
+    QueryPrefix {
+        /// Operation identity.
+        op_id: u64,
+        /// Immutable object inventory.
+        keys: Vec<StorageKey>,
+        /// Dependency ordering for this inventory.
+        query: crate::prefix::PrefixQuery,
     },
     /// Fetch keys into Host blocks.
     Get {
@@ -209,6 +220,7 @@ struct Job {
     kind: Kind,
     keys: Vec<String>,
     ranges: Vec<Option<Range>>,
+    prefix_query: Option<crate::prefix::PrefixQuery>,
 }
 
 impl Job {
@@ -456,7 +468,7 @@ impl Shared {
     }
 
     /// Complete `op_id` with `result` (under the state lock).
-    fn finish(&self, state: &mut State, op_id: u64, result: IoResult) {
+    fn finish(&self, state: &mut State, op_id: u64, result: IoResult, examined: Option<Vec<bool>>) {
         let now = (self.clock)();
         let Some(job_state) = state.jobs.get_mut(&op_id) else {
             return;
@@ -471,6 +483,9 @@ impl Shared {
         let counters = &mut state.counters[job.kind.index()];
         counters.completed += 1;
         for position in job.local() {
+            if examined.as_ref().is_some_and(|keys| !keys[position]) {
+                continue;
+            }
             if result.success[position] {
                 counters.success_keys += 1;
                 if let Some(range) = job.ranges.get(position).copied().flatten() {
@@ -509,7 +524,14 @@ impl Shared {
     }
 
     fn submit(&self, job: Job) -> Result<(), ExecutorError> {
-        if job.keys.is_empty() || job.keys.len() > self.config.max_keys_per_operation {
+        let key_limit = if job.prefix_query.is_some() {
+            65536
+        } else if job.kind == Kind::Get {
+            self.config.max_get_keys
+        } else {
+            self.config.max_keys_per_operation
+        };
+        if job.keys.is_empty() || job.keys.len() > key_limit {
             return Err(ExecutorError::Invalid("its key count"));
         }
         let mut state = self.lock();
@@ -562,7 +584,7 @@ impl Shared {
             || queue.len() >= self.config.max_operations
         {
             state.counters[kind.index()].rejected += 1;
-            self.finish(&mut state, op_id, Self::rejected(num_keys));
+            self.finish(&mut state, op_id, Self::rejected(num_keys), None);
             return Ok(());
         }
         state.queues[kind.index()].push_back(op_id);
@@ -594,7 +616,7 @@ impl Shared {
             // Retire at once, even with every worker blocked in native I/O:
             // the queue entry cannot start after this, and its worker skips
             // it.
-            self.finish(state, op_id, Self::rejected(keys));
+            self.finish(state, op_id, Self::rejected(keys), None);
         }
     }
 
@@ -629,7 +651,7 @@ impl Shared {
             let job = Arc::clone(&job_state.job);
             if job_state.cancelled || stopping || io_blocked || job.epoch != epoch {
                 state.counters[kind.index()].rejected += 1;
-                self.finish(&mut state, op_id, Self::rejected(job.keys.len()));
+                self.finish(&mut state, op_id, Self::rejected(job.keys.len()), None);
                 continue;
             }
             let now = (self.clock)();
@@ -637,24 +659,28 @@ impl Shared {
             job_state.started_at = Some(now);
             state.counters[kind.index()].queue_seconds += queued;
             drop(state);
-            let result = self.run(&job);
+            let (result, examined) = self.run(&job);
             let mut state = self.lock();
-            self.finish(&mut state, op_id, result);
+            self.finish(&mut state, op_id, result, examined);
         }
     }
 
     /// Run `job` against the store, outside the state lock.
-    fn run(&self, job: &Job) -> IoResult {
+    fn run(&self, job: &Job) -> (IoResult, Option<Vec<bool>>) {
+        let mut examined = None;
         let local = job.local();
         let keys = job.keys.len();
         if local.is_empty() {
             // No native work on this owner: it neither probes the backend's
             // health nor charges bytes it did not move.
-            return IoResult {
-                success: vec![true; keys],
-                retired: true,
-                object_failures: vec![false; keys],
-            };
+            return (
+                IoResult {
+                    success: vec![true; keys],
+                    retired: true,
+                    object_failures: vec![false; keys],
+                },
+                None,
+            );
         }
         let local_keys: Vec<String> = local.iter().map(|&i| job.keys[i].clone()).collect();
         let local_ranges: Vec<Range> = match job.kind {
@@ -688,7 +714,26 @@ impl Shared {
                 self.lock().counters[job.kind.index()].backend_calls += 1;
                 let started = (self.clock)();
                 let called = match job.kind {
-                    Kind::Query => self.store.batch_exists(&local_keys).map(|flags| {
+                    Kind::Query => (match &job.prefix_query {
+                        Some(query) => {
+                            self.store
+                                .query_prefix(&local_keys, query)
+                                .and_then(|flags| {
+                                    if flags.len() != local_keys.len() {
+                                        return Err(crate::StoreError(
+                                            "malformed prefix query result".into(),
+                                        ));
+                                    }
+                                    examined = Some(flags.iter().map(Option::is_some).collect());
+                                    Ok(flags
+                                        .into_iter()
+                                        .map(|flag| flag.unwrap_or(false))
+                                        .collect())
+                                })
+                        }
+                        None => self.store.batch_exists(&local_keys),
+                    })
+                    .map(|flags| {
                         tracing::debug!(
                             op_id = job.op_id,
                             keys = flags.len(),
@@ -720,6 +765,14 @@ impl Shared {
                     if valid {
                         Ok(result)
                     } else {
+                        if !result.retired {
+                            // A protocol error cannot establish native retirement.
+                            return Ok(IoResult {
+                                success: vec![false; local.len()],
+                                retired: false,
+                                object_failures: vec![false; local.len()],
+                            });
+                        }
                         Err("malformed L3 result".to_owned())
                     }
                 });
@@ -760,11 +813,14 @@ impl Shared {
             success[position] = result.success[k];
             object_failures[position] = result.object_failures[k];
         }
-        IoResult {
-            success,
-            retired: result.retired,
-            object_failures,
-        }
+        (
+            IoResult {
+                success,
+                retired: result.retired,
+                object_failures,
+            },
+            examined,
+        )
     }
 }
 
@@ -804,6 +860,10 @@ impl Executor {
         config: ExecutorConfig,
         clock: Clock,
     ) -> Self {
+        assert!(
+            config.max_keys_per_operation > 0 && config.max_get_keys > 0,
+            "storage batch and Host reservation limits must be positive"
+        );
         assert_eq!(
             host.len,
             layout.bytes(),
@@ -930,6 +990,7 @@ impl Executor {
             kind,
             keys,
             ranges,
+            prefix_query: None,
         })
     }
 
@@ -950,6 +1011,22 @@ impl Executor {
                         kind: Kind::Query,
                         keys,
                         ranges: Vec::new(),
+                        prefix_query: None,
+                    }
+                }
+                Operation::QueryPrefix { op_id, keys, query } => {
+                    query
+                        .validate(keys.len())
+                        .map_err(|_| ExecutorError::Invalid("prefix dependencies"))?;
+                    let (epoch, prefix, keys) = self.object_keys(keys)?;
+                    Job {
+                        op_id: *op_id,
+                        epoch,
+                        prefix,
+                        kind: Kind::Query,
+                        keys,
+                        ranges: Vec::new(),
+                        prefix_query: Some(query.clone()),
                     }
                 }
                 Operation::Get {
@@ -981,6 +1058,15 @@ impl Executor {
                     (self.shared.metrics.get(), job.completed_at)
                 {
                     metrics.observe(job.job.kind.name(), "completion_poll", "ok", now - finished);
+                    if now - finished >= 0.1 {
+                        tracing::warn!(
+                            op_id = completion.op_id,
+                            kind = job.job.kind.name(),
+                            keys = job.job.keys.len(),
+                            wait_ms = (now - finished) * 1000.0,
+                            "L3 completion waited for control polling"
+                        );
+                    }
                 }
             }
         }
@@ -1384,6 +1470,7 @@ mod tests {
 
     type MetadataFn = dyn Fn(&str) -> Result<Option<Vec<u8>>, StoreError> + Send + Sync;
     type ExistsFn = dyn Fn(&[String]) -> Result<Vec<bool>, StoreError> + Send + Sync;
+    type PrefixFn = dyn Fn(&[String]) -> Result<Vec<Option<bool>>, StoreError> + Send + Sync;
     type IoFn =
         dyn Fn(&[String], HostBuffer, &[Range]) -> Result<IoResult, StoreError> + Send + Sync;
     /// The gets and puts a store ran, in order, with their keys.
@@ -1397,6 +1484,7 @@ mod tests {
         metadata_get: Option<Box<MetadataFn>>,
         metadata_unretired: bool,
         exists: Option<Box<ExistsFn>>,
+        prefix: Option<Box<PrefixFn>>,
         get: Option<Box<IoFn>>,
         put: Option<Box<IoFn>>,
         /// Clearing a namespace fails.
@@ -1439,6 +1527,20 @@ mod tests {
             }
         }
 
+        fn query_prefix(
+            &self,
+            keys: &[String],
+            query: &crate::prefix::PrefixQuery,
+        ) -> Result<Vec<Option<bool>>, StoreError> {
+            query.validate(keys.len())?;
+            match &self.prefix {
+                Some(prefix) => prefix(keys),
+                None => self
+                    .batch_exists(keys)
+                    .map(|flags| flags.into_iter().map(Some).collect()),
+            }
+        }
+
         fn batch_get_into(
             &self,
             keys: &[String],
@@ -1477,6 +1579,7 @@ mod tests {
     const CONFIG: ExecutorConfig = ExecutorConfig {
         max_operations: 32,
         max_keys_per_operation: 256,
+        max_get_keys: 256,
         query_workers: 2,
         read_workers: 2,
         write_workers: 1,
@@ -2126,7 +2229,7 @@ mod tests {
             .unwrap();
         // Cover both windows: already selected by a worker but not yet given
         // a backend permission, and frozen keys not yet submitted at the cut.
-        let rejected = executor.shared.run(&stale);
+        let (rejected, _) = executor.shared.run(&stale);
         assert_eq!(rejected.success, [false]);
         assert!(rejected.retired);
         executor.shared.submit(stale).unwrap();
@@ -2417,6 +2520,88 @@ mod tests {
     }
 
     #[test]
+    fn prefix_inventory_is_not_split_by_the_ordinary_put_batch_limit() {
+        let harness = Harness::new(
+            TestStore::new(),
+            ExecutorConfig {
+                max_keys_per_operation: 1,
+                ..CONFIG
+            },
+        );
+        harness
+            .executor()
+            .submit(&[Operation::QueryPrefix {
+                op_id: 1,
+                keys: ["a", "b", "c"].iter().map(|name| key(name)).collect(),
+                query: crate::prefix::PrefixQuery {
+                    history: vec![crate::prefix::HistoryDependency {
+                        before_tokens: 0,
+                        end_tokens: 128,
+                        key_index: 0,
+                    }],
+                    checkpoints: vec![crate::prefix::CheckpointDependency {
+                        tokens: 128,
+                        key_indices: vec![1, 2],
+                    }],
+                },
+            }])
+            .unwrap();
+        let done = &harness.wait(1)[0];
+        assert!(done.retired);
+        assert_eq!(done.success.len(), 3);
+    }
+
+    #[test]
+    fn ordered_query_does_not_count_unexamined_keys_as_misses() {
+        let harness = Harness::new(
+            TestStore {
+                prefix: Some(Box::new(|_| Ok(vec![Some(true), Some(false), None]))),
+                ..TestStore::new()
+            },
+            CONFIG,
+        );
+        harness
+            .executor()
+            .submit(&[Operation::QueryPrefix {
+                op_id: 1,
+                keys: ["a", "b", "c"].iter().map(|name| key(name)).collect(),
+                query: crate::prefix::PrefixQuery {
+                    history: vec![],
+                    checkpoints: vec![],
+                },
+            }])
+            .unwrap();
+        let done = &harness.wait(1)[0];
+        assert_eq!(done.success, [true, false, false]);
+        let counters = row(&harness.executor().snapshot(), "query");
+        assert_eq!(counters.success_keys, 1.0);
+        assert_eq!(counters.failed_keys, 1.0);
+    }
+
+    #[test]
+    fn malformed_unretired_complete_read_keeps_host_bytes_quarantined() {
+        let mut harness = Harness::new(
+            TestStore {
+                get: Some(Box::new(|_, _, _| {
+                    Ok(IoResult {
+                        success: vec![],
+                        retired: false,
+                        object_failures: vec![],
+                    })
+                })),
+                ..TestStore::new()
+            },
+            CONFIG,
+        );
+        harness.executor().submit(&[get(1, "a", 1)]).unwrap();
+        let done = &harness.wait(1)[0];
+        assert!(!done.retired);
+        assert_eq!(done.success, [false]);
+        assert!(!harness.executor().is_idle());
+        assert!(harness.close(Duration::ZERO).is_err());
+    }
+
+    #[test]
     fn operation_credits_bound_what_is_in_flight() {
         let harness = Harness::new(
             TestStore::new(),
@@ -2436,11 +2621,136 @@ mod tests {
     }
 
     #[test]
+    fn one_reserved_read_submits_all_objects_and_preserves_bytes() {
+        let store = TestStore::new();
+        let calls = store.calls.clone();
+        let mut harness = Harness::new(
+            store,
+            ExecutorConfig {
+                max_keys_per_operation: 1,
+                max_get_keys: 3,
+                ..CONFIG
+            },
+        );
+        for (i, name) in ["a", "b", "c"].into_iter().enumerate() {
+            harness.pool[i * 24..i * 24 + 8].fill((i + 1) as u8);
+            harness
+                .executor()
+                .submit(&[put((i + 1) as u64, name, (i + 1) as i32)])
+                .unwrap();
+            assert!(harness.wait(1)[0].success[0]);
+        }
+        harness.pool.fill(0);
+        harness
+            .executor()
+            .submit(&[Operation::Get {
+                op_id: 4,
+                keys: ["a", "b", "c"].iter().map(|name| key(name)).collect(),
+                host_blocks: vec![1, 2, 3],
+            }])
+            .unwrap();
+        let done = &harness.wait(1)[0];
+        assert!(done.retired);
+        assert_eq!(done.success, [true, true, true]);
+        for i in 0..3 {
+            assert_eq!(&harness.pool[i * 24..i * 24 + 8], &[(i + 1) as u8; 8]);
+        }
+        let calls = calls.lock().unwrap();
+        let reads: Vec<_> = calls.iter().filter(|(kind, _)| *kind == "get").collect();
+        assert_eq!(reads.len(), 1);
+        assert_eq!(reads[0].1.len(), 3);
+    }
+
+    #[test]
+    fn an_unretired_complete_read_retains_the_reservation() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let n = count.clone();
+        let mut harness = Harness::new(
+            TestStore {
+                get: Some(Box::new(move |keys, _, _| {
+                    n.fetch_add(1, Ordering::SeqCst);
+                    Ok(IoResult {
+                        success: vec![false; keys.len()],
+                        retired: false,
+                        object_failures: vec![false; keys.len()],
+                    })
+                })),
+                ..TestStore::new()
+            },
+            ExecutorConfig {
+                max_keys_per_operation: 1,
+                max_get_keys: 3,
+                ..CONFIG
+            },
+        );
+        harness
+            .executor()
+            .submit(&[Operation::Get {
+                op_id: 1,
+                keys: ["a", "b", "c"].iter().map(|name| key(name)).collect(),
+                host_blocks: vec![1, 2, 3],
+            }])
+            .unwrap();
+        let done = &harness.wait(1)[0];
+        assert!(!done.retired);
+        assert_eq!(done.success, [false, false, false]);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert!(!harness.executor().is_idle());
+        assert!(harness.close(Duration::ZERO).is_err());
+    }
+
+    #[test]
+    fn cancelling_an_inflight_complete_read_waits_for_native_retirement() {
+        let entered = Arc::new(Event::default());
+        let released = Arc::new(Event::default());
+        let (e, r) = (entered.clone(), released.clone());
+        let store = TestStore {
+            get: Some(Box::new(move |keys, _, _| {
+                e.set();
+                assert!(r.wait(Duration::from_secs(2)));
+                Ok(IoResult {
+                    success: vec![true; keys.len()],
+                    retired: true,
+                    object_failures: vec![false; keys.len()],
+                })
+            })),
+            ..TestStore::new()
+        };
+        let calls = store.calls.clone();
+        let harness = Harness::new(
+            store,
+            ExecutorConfig {
+                max_keys_per_operation: 1,
+                max_get_keys: 3,
+                ..CONFIG
+            },
+        );
+        let _release = ReleaseOnDrop(released.clone());
+        harness
+            .executor()
+            .submit(&[Operation::Get {
+                op_id: 1,
+                keys: ["a", "b", "c"].iter().map(|name| key(name)).collect(),
+                host_blocks: vec![1, 2, 3],
+            }])
+            .unwrap();
+        assert!(entered.wait(Duration::from_secs(2)));
+        harness
+            .executor()
+            .submit(&[Operation::Cancel { op_id: 1 }])
+            .unwrap();
+        released.set();
+        assert!(harness.wait(1)[0].retired);
+        assert_eq!(calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
     fn the_key_limit_and_increasing_ids_are_enforced() {
         let harness = Harness::new(
             TestStore::new(),
             ExecutorConfig {
                 max_keys_per_operation: 2,
+                max_get_keys: 2,
                 ..CONFIG
             },
         );

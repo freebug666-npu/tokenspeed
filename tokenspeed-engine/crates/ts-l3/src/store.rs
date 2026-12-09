@@ -105,6 +105,18 @@ pub trait Store: Send + Sync {
     /// Per key: the object exists.
     fn batch_exists(&self, keys: &[String]) -> Result<Vec<bool>, StoreError>;
 
+    /// Query one ordered prefix inventory; generic stores use their ordinary
+    /// availability call. The 3FS implementation delegates traversal to Master.
+    fn query_prefix(
+        &self,
+        keys: &[String],
+        query: &crate::prefix::PrefixQuery,
+    ) -> Result<Vec<Option<bool>>, StoreError> {
+        query.validate(keys.len())?;
+        self.batch_exists(keys)
+            .map(|flags| flags.into_iter().map(Some).collect())
+    }
+
     /// Read objects into Host ranges.
     fn batch_get_into(
         &self,
@@ -150,6 +162,14 @@ impl<S: Store + ?Sized> Store for Arc<S> {
 
     fn batch_exists(&self, keys: &[String]) -> Result<Vec<bool>, StoreError> {
         (**self).batch_exists(keys)
+    }
+
+    fn query_prefix(
+        &self,
+        keys: &[String],
+        query: &crate::prefix::PrefixQuery,
+    ) -> Result<Vec<Option<bool>>, StoreError> {
+        (**self).query_prefix(keys, query)
     }
 
     fn batch_get_into(

@@ -99,10 +99,14 @@ boundary. This accommodates transports that reject one large registration while
 accepting the same pool in several regions, without reducing L2 capacity or
 adding staging copies. Registration and deregistration remain startup/shutdown
 work; reads and writes retain their ordinary object ranges.
-When peer sharing uses the same allocation, startup supplies the Store's exact
-Host registration regions to the peer engine, preserving its Device regions.
+When a Mooncake Store and peer sharing use the same allocation, startup supplies
+the Store's exact Host registration regions to the peer engine, preserving its
+Device regions.
 Separate overlapping partitions of one Host allocation can fail native memory
 registration even when each partition succeeds independently.
+3FS uses separate native I/O staging, so its startup preserves the platform
+planner's existing Peer Host registrations and does not replace them with a
+Store-wide registration. It needs no separate registration-size setting.
 
 The separate layout-metadata staging frame is page-aligned and registered during
 Store connection on the initialization thread. Background layout workers reuse
@@ -192,35 +196,20 @@ completion protocol; storage completion never substitutes for an H2D fence.
    minimum, bypasses L3. Otherwise it considers a bounded extension of that
    prefix, respecting replay/logprob limits and group geometry. It expands
    full prefix boundaries and matching tails from the local `TailTable`, plus
-   the exact reusable request bound. Query credits first cover the longest
-   boundary whose complete missing dependencies fit: Full history, the SWA
-   window and each State checkpoint at that boundary that the Device's
-   prefix does not supply (the Host-suffix rule of
-   [cache concepts](cache-concepts.md#the-coordinator-layer-csrccachecoordinator)).
-   Shorter fallback boundaries contribute their distinct missing keys only
-   when the whole additional set fits. Historical State checkpoints cannot crowd out the
-   prompt-end checkpoint needed for the longest restore.
+   the exact reusable request bound. A linear inventory covers all missing
+   Full history, windows and legal State boundaries beyond the local prefix.
+   The per-operation key limit bounds individual RPCs, not the complete
+   request's recoverable length. Incidental local holes, exact tails and
+   held Peer dependencies retain the ordinary matcher semantics.
 2. The storage subset of `plan.cache` carries a query with a monotonically
    increasing operation ID and immutable keys. Querying reserves no Device
-   pages or batch slots. Host restoration first probes each required Full
-   group's first missing block, then queries history in bounded batches.
-   Every completion reuses the ordinary matcher: a Full gap removes later
-   queries, while State/window misses can choose an earlier checkpoint.
-   After the cold probe, history uses the configured bounded batch budget
-   (`max_keys_per_operation`, default 2048).
-   This avoids extra scheduler turns waiting behind another DP rank's forward.
-   Endpoint State is queried only after the Full boundary is confirmed, so a
-   missing partial tail does not trigger speculative older State queries.
-   A batch may overscan past a middle Full gap; the result prevents subsequent
-   history batches. Failed State groups batch
-   earlier checkpoints. If no checkpoint in the current bounded inventory
-   works, the next inventory moves below that window or the confirmed Full
-   gap, carrying its existing observations. This can find sparse earlier
-   State without growing one request's inventory beyond the operation's key
-   budget or querying confirmed Full objects again. All batches share the
-   original wait deadline and the `Prefetching` state's one outstanding lease.
-   This is the Host path; direct Device discovery uses its existing Master
-   prefix-query protocol.
+   pages or batch slots. Each bounded batch fills its key budget with ordered
+   Full history and the current endpoint's dependencies. Every completion
+   reuses the ordinary matcher: a Full gap prevents later history batches,
+   while State/window misses can choose an earlier checkpoint. Observations
+   are reused within this request. All batches share the original wait
+   deadline and the `Prefetching` state's one outstanding lease. The direct
+   Device path retains its existing Master prefix-query protocol.
 3. After all owners report existence, C++ runs the existing group matcher
    with these temporary hints. It pins warm dependencies only while allocating
    Host destinations, releasing those temporary references before returning
@@ -1053,6 +1042,16 @@ native match revalidates local pages and every owner before returning a hit.
 A no-hit, timeout, source-budget rejection or retired read failure resumes the
 ordinary compute path without repeatedly querying the same request.
 
+The Host 3FS client refreshes the SDK leader view in one background worker.
+It starts with a successful synchronous discovery, refreshes every 125 ms and
+retains the existing 250 ms client freshness bound. Payload and query workers
+use a fresh snapshot; an expired view waits for refresh and a refresh error
+fails the operation. No stale-leader fallback is introduced. Target creation
+is serialized after reading the view, so a delayed caller cannot reinstall an
+older target. A new leadership generation still creates fresh rings, handles
+and query hints, while existing jobs retain their own old client until native
+access ends. Close wakes waiting readers and joins the discovery worker.
+
 For HA, the inherited master entry may be `etcd://https://host:port,...`.
 The discovery adapter uses the installed Mooncake SDK's cluster namespace,
 TLS authentication and ready-leader view. A ready address is cached for at most
@@ -1150,3 +1149,75 @@ absent, the same lazy recovery enters the sparse inventory; every reduction
 retains the attempt's positive and negative rows and its original deadline.
 Small initial metadata batches limit work on short retained prefixes, then grow
 to the existing large batch limit for long continuous hits.
+
+Storage queries use the caller's existing key budget for each operation: history
+in prefix order and endpoint State share a batch when they fit. Missing history
+still bounds the next recovery candidate; a State hit never proves history
+completeness. There is no separate first-page probe. Write deduplication resolves
+locations without populating query-to-GET hints and reports its metadata lookup
+under the put operation kind.
+
+The query inventory covers the request's legal boundaries independently of the
+per-RPC key limit. It is built linearly from the existing prefix hashes. Long
+history can span several bounded queries without moving the candidate below
+the checkpoint that the writer actually published. Exact-tail dependencies are
+retained for stores that support them. Host allocation and GET credits remain
+bounded by the existing scheduler limits.
+
+A logical GET retains one existing scheduler reservation, bounded by
+`max_host_blocks`. The executor limits each payload call to
+`max_keys_per_operation` and reports one completion for the whole reservation.
+It stops between batches after cancellation/generation changes and stops
+immediately on unretired native access. No partial checkpoint is published;
+all Host references remain protected through the existing retirement protocol.
+The replica bounds GET replies by that same Host budget. This separates request
+recovery size from transport batching without raising either configured limit.
+PUT stage observations additionally distinguish native I/O, manifest sync and
+metadata publication. They time existing work without adding synchronization.
+
+Large Host 3FS metadata frames retain the caller-selected keys and lookup order,
+but use at most eight concurrent binary requests within one namespace. Requests
+up to 256 keys remain inline; larger requests are evenly divided with that
+target size and the fixed concurrency bound. Every started request is joined
+before returning, including on an error, and errors never publish partial
+lookup results. Bulk reads have a separate lazy connection pool so normal
+lookups and metadata publication retain their existing connections. This
+transport batching does not assume where hits end, change recovery candidates,
+cache misses across requests, or change Master ownership and epoch checks.
+
+A completed Host QUERY remains request-owned while other healthy storage work
+holds the credits its confirmed checkpoint needs. This wait retains metadata,
+not new Host or Device blocks, uses the original prefetch deadline, and does
+not repeat the completed metadata RPC. The GET atomically takes the QUERY's
+operation slot once its normal Host reservation succeeds. The global block and
+operation limits stay unchanged. A checkpoint exceeding the absolute limit,
+physical placement failure, congestion or unsafe retained work follows the
+ordinary fallback; only credits that current safe work can release are awaited.
+
+## Ordered metadata query
+
+A Host prefix query carries one immutable object inventory and explicit recovery
+relationships. Full-history objects are ordered by their exclusive token ends;
+State and window dependencies belong to descending checkpoint boundaries. The
+3FS index's `resolve-prefix` entry confirms history until the first absent
+object, then inspects sparse checkpoints inside that range. It does not assume
+where a miss occurs or add an initial one-page probe. Generic `resolve` remains
+an independent-object API for deduplication and ordinary location lookup, without
+request-time RPC fanout.
+
+The index returns the availability needed by the existing owner agreement. It
+must not hide an earlier locally complete checkpoint after finding a longer
+one: another owner may lack that longer State. The original replica intersection
+and live scheduler reservation remain authoritative. A missing State at one
+boundary never truncates continuous Full KV at later boundaries. Only successful
+lookups refresh segment CLOCK references; there is no new persistent dependency
+index or per-request negative cache.
+
+The prefix wire inventory uses the existing 65,536-digest protocol bound and
+16 MiB HTTP-body bound. These are distinct from Host credits and PUT batch size;
+no recovery length is clamped to fit a metadata frame. An over-limit operation
+is rejected before submission. A complete resource-admitted GET goes to the
+backend once; native ring/staging constraints remain the backend's responsibility.
+Cancellation keeps its one reservation until the complete native operation
+proves retirement, including malformed or failed replies. Unknown native
+retirement still prevents reuse of the Host destinations.

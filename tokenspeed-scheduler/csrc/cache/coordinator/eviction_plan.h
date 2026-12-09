@@ -20,6 +20,8 @@
 
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -32,7 +34,8 @@ namespace tokenspeed {
 // Planning never changes the pool. Callers supply the blocks that must leave together.
 class CacheEvictionPlan {
 public:
-    CacheEvictionPlan(const BlockPool& pool, const std::vector<CacheGroup>& groups) : shadow_{pool, groups} {}
+    CacheEvictionPlan(const BlockPool& pool, const std::vector<CacheGroup>& groups)
+        : shadow_{pool, groups}, group_generations_(groups.size()) {}
 
     // A demand per group: blocks in named buckets, blocks in any bucket, and
     // same-bucket pairs whose bucket the fit chooses (ShadowOccupancy::Fits).
@@ -40,9 +43,13 @@ public:
 
     void Remove(std::uint32_t group_id, CacheBlockLocation location) {
         shadow_.Remove(group_id, location);
+        ++group_generations_[group_id];
         ++removals_;
     }
-    void Restore(std::uint32_t group_id, CacheBlockLocation location) { shadow_.Restore(group_id, location); }
+    void Restore(std::uint32_t group_id, CacheBlockLocation location) {
+        shadow_.Restore(group_id, location);
+        ++group_generations_[group_id];
+    }
     std::size_t TouchedParents() const { return shadow_.TouchedParents(); }
     std::span<const std::int64_t> HolesByBucket(std::size_t group_index) const {
         return shadow_.HolesByBucket(group_index);
@@ -54,11 +61,13 @@ public:
     template <typename SelectNext>
     bool SelectUntilFits(std::span<const BlockPlacementDemand> block_demands, SelectNext&& select_next) const {
         std::int64_t shortfall = shadow_.ParentShortfall(block_demands);
+        if (shortfall == 0) return true;
+        FixedDemand capacity{shadow_, block_demands, group_generations_};
         std::int64_t asked_at = removals_;
         while (shortfall > 0) {
             if (!select_next()) return false;
             if (removals_ - asked_at >= shortfall) {
-                shortfall = shadow_.ParentShortfall(block_demands);
+                shortfall = capacity.ParentShortfall();
                 asked_at = removals_;
             }
         }
@@ -69,10 +78,12 @@ public:
     template <typename VictimSet>
     std::vector<VictimSet> Minimize(std::vector<VictimSet> victims,
                                     std::span<const BlockPlacementDemand> block_demands) {
+        if (victims.empty()) return victims;
+        FixedDemand capacity{shadow_, block_demands, group_generations_};
         for (auto it = victims.rbegin(); it != victims.rend(); ++it) {
             if (it->members.empty()) continue;
             for (const auto& member : it->members) Restore(member.group_id, member.location);
-            if (!Fits(block_demands)) {
+            if (capacity.ParentShortfall() != 0) {
                 for (const auto& member : it->members) Remove(member.group_id, member.location);
             } else {
                 it->members.clear();
@@ -84,7 +95,43 @@ public:
     }
 
 private:
+    // One fixed demand, scoped to this selection/minimization call. The shadow
+    // and demand are still authoritative; no result crosses a planner call.
+    class FixedDemand {
+    public:
+        FixedDemand(const ShadowOccupancy& shadow, std::span<const BlockPlacementDemand> demands,
+                    std::span<const std::uint64_t> generations)
+            : shadow_{shadow}, demands_{demands}, generations_{generations}, groups_(demands.size()) {
+            _assert(demands.size() == generations.size(), "a fixed demand takes one row per group");
+            for (std::size_t i = 0; i < groups_.size(); ++i) {
+                groups_[i] = {generations_[i], shadow_.GroupParentsNeeded(i, demands_[i])};
+                total_ += groups_[i].parents;
+            }
+        }
+        std::int64_t ParentShortfall() {
+            for (std::size_t i = 0; i < groups_.size(); ++i) {
+                auto& group = groups_[i];
+                if (group.generation == generations_[i]) continue;
+                const auto parents = shadow_.GroupParentsNeeded(i, demands_[i]);
+                total_ += parents - group.parents;
+                group = {generations_[i], parents};
+            }
+            return std::max<std::int64_t>(total_ - shadow_.EmptyParents(), 0);
+        }
+
+    private:
+        struct Group {
+            std::uint64_t generation;
+            std::int64_t parents;
+        };
+        const ShadowOccupancy& shadow_;
+        std::span<const BlockPlacementDemand> demands_;
+        std::span<const std::uint64_t> generations_;
+        std::vector<Group> groups_;
+        std::int64_t total_{0};
+    };
     ShadowOccupancy shadow_;
+    std::vector<std::uint64_t> group_generations_;
     // Removes so far; a Restore never brings a fit closer, so it is not
     // subtracted (SelectUntilFits).
     std::int64_t removals_{0};

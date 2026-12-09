@@ -122,15 +122,20 @@ public:
         _assert(block_demands.size() == groups_.size(), "a shadow fit takes one demand per group");
         std::int64_t parents_needed = 0;
         for (std::size_t i = 0; i < groups_.size(); ++i) {
-            const std::span<std::int64_t> scratch =
-                block_demands[i].same_bucket_pairs == 0
-                    ? std::span<std::int64_t>{}
-                    : std::span<std::int64_t>(pair_scratch_).first(holes_by_bucket_[i].size());
-            parents_needed += ParentsNeededForBucketsAndPairs(block_demands[i], holes_by_bucket_[i],
-                                                              pool_.Packing(static_cast<std::uint32_t>(i)), scratch);
+            parents_needed += GroupParentsNeeded(i, block_demands[i]);
         }
         return std::max<std::int64_t>(parents_needed - empty_parent_count_, 0);
     }
+
+    // Fixed-demand selection can recompute only groups whose occupancy changed.
+    std::int64_t GroupParentsNeeded(std::size_t i, const BlockPlacementDemand& demand) const {
+        const std::span<std::int64_t> scratch =
+            demand.same_bucket_pairs == 0 ? std::span<std::int64_t>{}
+                                          : std::span<std::int64_t>(pair_scratch_).first(holes_by_bucket_[i].size());
+        return ParentsNeededForBucketsAndPairs(demand, holes_by_bucket_[i],
+                                               pool_.Packing(static_cast<std::uint32_t>(i)), scratch);
+    }
+    std::int64_t EmptyParents() const { return empty_parent_count_; }
 
     // Group i's holes per bucket as the tentative victims would leave them.
     std::span<const std::int64_t> HolesByBucket(std::size_t i) const { return holes_by_bucket_[i]; }

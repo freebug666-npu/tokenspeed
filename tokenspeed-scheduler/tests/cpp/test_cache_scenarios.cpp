@@ -8685,4 +8685,94 @@ TEST_F(BoundedReplayDecodeRoleSuite, RemoteAdmissionLandsTheRetainedTailAndRepla
     EXPECT_EQ(FindForwardBatch(plan)->request_ids.size(), 0u) << "the peer prefills; nothing runs locally";
 }
 
+class L3CreditWaitSuite : public L3LeaseLifetimeSuite {
+protected:
+    SchedulerConfig MakeConfig() override {
+        auto cfg = L3LeaseLifetimeSuite::MakeConfig();
+        cfg.storage_config->max_host_blocks = 6;
+        return cfg;
+    }
+    StorageGetOperation BeginCreditWait() {
+        Submit(MakeRequestSpec("a", 4, 1));
+        Submit(MakeRequestSpec("b", 4, 101));
+        Tick(1, false);
+        const auto queries = ExtractCacheOpsOfKind<StorageOperation>(PlanOnce());
+        EXPECT_EQ(queries.size(), 2u);
+        for (const auto& op : queries) {
+            const auto& query = std::get<StorageQueryOperation>(std::get<StorageOperation>(op));
+            Retire(query.op_id, query.keys.size());
+        }
+        const auto reads = ExtractCacheOpsOfKind<StorageOperation>(PlanOnce());
+        EXPECT_EQ(reads.size(), 1u);
+        if (reads.size() != 1) throw std::runtime_error("second prefix did not wait for credits");
+        return std::get<StorageGetOperation>(std::get<StorageOperation>(reads.front()));
+    }
+};
+
+TEST_F(L3CreditWaitSuite, AConfirmedPrefixWaitsForOtherReadCreditsWithoutQueryingAgain) {
+    Submit(MakeRequestSpec("a", 4, 1));
+    Submit(MakeRequestSpec("b", 4, 101));
+    Tick(1, false);
+    const auto queries = ExtractCacheOpsOfKind<StorageOperation>(PlanOnce());
+    ASSERT_EQ(queries.size(), 2u);
+    for (const auto& op : queries) {
+        const auto& query = std::get<StorageQueryOperation>(std::get<StorageOperation>(op));
+        Retire(query.op_id, query.keys.size());
+    }
+    const auto reads = ExtractCacheOpsOfKind<StorageOperation>(PlanOnce());
+    ASSERT_EQ(reads.size(), 1u) << "wait for four credits instead of shortening/recomputing the second prefix";
+    const auto first = std::get<StorageGetOperation>(std::get<StorageOperation>(reads.front()));
+    ASSERT_EQ(first.keys.size(), 4u);
+    EXPECT_EQ(scheduler_->StorageHeldBlocks(), 4u);
+    EXPECT_EQ(scheduler_->GetStorageStats().waiting_requests, 2u);
+    Retire(first.op_id, first.keys.size());
+    Tick(2, false);
+    EXPECT_TRUE(ExtractCacheOpsOfKind<StorageOperation>(PlanOnce()).empty());
+    EXPECT_EQ(scheduler_->GetStorageStats().ready_requests, 1u);
+    EXPECT_EQ(scheduler_->GetStorageStats().waiting_requests, 1u);
+    // A completed ready hold releases its credits through the normal lease
+    // lifecycle; the second request reuses its existing query result.
+    SendAbortEvent("a");
+    Tick(3, false);
+    const auto later = ExtractCacheOpsOfKind<StorageOperation>(PlanOnce());
+    ASSERT_EQ(later.size(), 1u);
+    const auto second = std::get<StorageGetOperation>(std::get<StorageOperation>(later.front()));
+    EXPECT_EQ(second.keys.size(), 4u);
+    EXPECT_EQ(scheduler_->StorageHeldBlocks(), 4u);
+    Retire(second.op_id, second.keys.size());
+    SendAbortEvent("b");
+    Tick(4, false);
+    PlanOnce();
+    EXPECT_EQ(scheduler_->StorageHeldBlocks(), 0u);
+    EXPECT_FALSE(scheduler_->StoragePending());
+}
+
+TEST_F(L3CreditWaitSuite, CreditWaitingUsesTheOriginalDeadlineAndRetiresOnlyActualIO) {
+    const auto first = BeginCreditWait();
+    Tick(102, false);
+    EXPECT_EQ(scheduler_->GetStorageStats().waiting_requests, 0u);
+    EXPECT_EQ(scheduler_->GetStorageStats().wait_timeouts, 2u);
+    EXPECT_EQ(scheduler_->StorageHeldBlocks(), 4u) << "the timed-out native GET still owns its destination";
+    const auto cancellations = ExtractCacheOpsOfKind<StorageOperation>(PlanOnce());
+    ASSERT_EQ(cancellations.size(), 1u);
+    EXPECT_EQ(std::get<StorageCancelOperation>(std::get<StorageOperation>(cancellations.front())).op_id, first.op_id);
+    Retire(first.op_id, first.keys.size());
+    EXPECT_EQ(scheduler_->StorageHeldBlocks(), 0u);
+    EXPECT_FALSE(scheduler_->StoragePending());
+}
+
+TEST_F(L3CreditWaitSuite, AnAbortOfCreditWaitingCreatesNoExtraNativeCancellation) {
+    const auto first = BeginCreditWait();
+    SendAbortEvent("b");
+    EXPECT_TRUE(ExtractCacheOpsOfKind<StorageOperation>(PlanOnce()).empty());
+    EXPECT_EQ(scheduler_->GetStorageStats().waiting_requests, 1u);
+    EXPECT_EQ(scheduler_->StorageHeldBlocks(), 4u);
+    Retire(first.op_id, first.keys.size());
+    SendAbortEvent("a");
+    Tick(2, false);
+    PlanOnce();
+    EXPECT_EQ(scheduler_->StorageHeldBlocks(), 0u);
+    EXPECT_FALSE(scheduler_->StoragePending());
+}
+
 }  // namespace tokenspeed::test

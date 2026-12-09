@@ -268,6 +268,9 @@ pub trait DataPlane {
         dispatch: &Dispatch<'_>,
     ) -> Result<Option<Self::Pending>, DataPlaneError>;
 
+    /// Check completion without waiting, committing results or issuing device work.
+    fn forward_ready(&mut self, pending: &Self::Pending) -> Result<bool, DataPlaneError>;
+
     /// Wait for a forward's results.
     fn complete(&mut self, pending: Self::Pending) -> Result<ForwardResult, DataPlaneError>;
 
@@ -1551,7 +1554,10 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         } else {
             0
         };
-        self.commit_down_to(depth, events, outputs, released)?;
+        while self.in_flight.len() > depth {
+            self.progress_storage_before_commit()?;
+            self.commit_down_to(self.in_flight.len() - 1, events, outputs, released)?;
+        }
         Ok(device_work || storage_work || shared_l2_work)
     }
 
@@ -4055,6 +4061,130 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Retire request-owned storage while the ordinary output fence is not
+    /// ready. Only this replica participates: idle attention-DP replicas may
+    /// already be waiting in the next outer round. No forward or admission is
+    /// run here, and cache device work stays behind the dispatched forward.
+    fn progress_storage_before_commit(&mut self) -> Result<(), LoopError> {
+        while self.l3.is_some() && self.scheduler.storage_reads_can_progress() {
+            let readiness = {
+                let pending = &self.in_flight.front().expect("a pending commit").2;
+                let data_plane = &mut self.data_plane;
+                let _window = self
+                    .peer
+                    .as_ref()
+                    .filter(|_| self.copies_confirmed_at.is_none())
+                    .and_then(|peer| {
+                        peer.cache_window(crate::peer::CacheWait::Complete, self.forwards_completed)
+                    });
+                ArcMutexGuard::unlocked(&mut self.scheduler, || data_plane.forward_ready(pending))
+            };
+            // A local device-query failure must fail every owner rather than
+            // strand the other owners in the following storage collective.
+            let vote = match &readiness {
+                Ok(true) => 1,
+                Ok(false) => 0,
+                Err(_) => -1,
+            };
+            let ready = if self.ranks.replica.size() > 1 {
+                self.ranks
+                    .mesh
+                    .all_reduce(&self.ranks.replica, &[vote], Reduce::Min)?[0]
+            } else {
+                vote
+            };
+            if ready < 0 {
+                return Err(readiness
+                    .err()
+                    .unwrap_or_else(|| {
+                        DataPlaneError(
+                            "another replica owner failed its forward readiness query".into(),
+                        )
+                    })
+                    .into());
+            }
+            if ready > 0 {
+                break;
+            }
+
+            let report = self.l3.as_ref().expect("configured L3").report();
+            let reports = if self.ranks.replica.size() > 1 {
+                self.ranks.mesh.all_gather(&self.ranks.replica, &report)?
+            } else {
+                vec![report]
+            };
+            let storage = self
+                .l3
+                .as_mut()
+                .expect("configured L3")
+                .agree(&reports, false, true)?;
+            let mut acknowledged = if self.cache_ops.open() > 0 {
+                let polled = self.data_plane.poll_cache_events()?;
+                self.cache_ops
+                    .acknowledged(polled, &mut self.ranks.mesh, &self.ranks.replica)?
+            } else {
+                Vec::new()
+            };
+            if let Some(shared) = self.shared_l2.as_mut() {
+                acknowledged.extend(shared.poll_writes()?);
+            }
+            let changed = !storage.done.is_empty() || !acknowledged.is_empty();
+            self.scheduler
+                .advance_head(&storage, &acknowledged)
+                .map_err(|error| LoopError::Scheduler(error.what().to_owned()))?;
+            // Polling an unfinished backend does not require rebuilding its
+            // prefix plan. Plan only after new facts or deadline detachment.
+            if changed || !self.scheduler.storage_reads_can_progress() {
+                let plan = self
+                    .scheduler
+                    .next_execution_plan(false, self.config.prefill_delay.is_some());
+                self.l3.as_ref().expect("configured L3").submit(&plan)?;
+                if let Some(shared) = self.shared_l2.as_mut() {
+                    shared.dispatch(&plan, self.in_flight.len())?;
+                }
+                let cache_ops = plan.cache_ops();
+                self.cache_ops.dispatched(&cache_ops);
+                let retirement_id = if self.replay_retirements.is_some()
+                    && cache_ops
+                        .iter()
+                        .any(|op| op.kind == CacheOpKind::SnapshotStore)
+                {
+                    self.issue_replay_retirement()
+                } else {
+                    None
+                };
+                self.dispatch_peer(&plan)?;
+                let has_copies = plan.has_pages_to_copy();
+                if plan.needs_device() || retirement_id.is_some() {
+                    self.data_plane.execute(
+                        plan,
+                        &Dispatch {
+                            retirement_id,
+                            ..Dispatch::default()
+                        },
+                    )?;
+                    if has_copies {
+                        self.copies_confirmed_at = Some(self.forwards_dispatched + 1);
+                    }
+                }
+            }
+            if !self.scheduler.storage_reads_can_progress() {
+                break;
+            }
+            let _window = self
+                .peer
+                .as_ref()
+                .filter(|_| self.copies_confirmed_at.is_none())
+                .and_then(|peer| {
+                    peer.cache_window(crate::peer::CacheWait::Complete, self.forwards_completed)
+                });
+            ArcMutexGuard::unlocked(&mut self.scheduler, || {
+                std::thread::sleep(Duration::from_millis(1))
+            });
         }
         Ok(())
     }

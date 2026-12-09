@@ -81,6 +81,14 @@ bool StorageTransferManager::HasProgressPending() const {
         operations_, [](const auto& entry) { return !entry.second.retained_after_clear && !entry.second.quarantined; });
 }
 
+bool StorageTransferManager::HasRequestReadsInFlight() const {
+    return std::ranges::any_of(operations_, [](const auto& entry) {
+        const auto& ticket = entry.second;
+        return ticket.kind != StorageKind::kPut && !ticket.Completed() && !ticket.detached && !ticket.quarantined &&
+               !ticket.retained_after_clear;
+    });
+}
+
 std::size_t StorageTransferManager::NumRetainedOperations() const {
     return std::ranges::count_if(operations_, [](const auto& entry) { return entry.second.retained_after_clear; });
 }
@@ -214,6 +222,17 @@ StorageLease StorageTransferManager::StartQuery(std::vector<CacheKey> keys, std:
     return StorageLease{*this, id};
 }
 
+StorageLease StorageTransferManager::StartPrefixQuery(StorageQuery query) {
+    // Binary metadata protocol bound, separate from GET Host credits and PUT batches.
+    if (query.keys.empty() || query.keys.size() > 65536 || !query.prefix_query || !CanStart()) return {};
+    _assert(query.keys.size() == query.key_tokens.size(), "Each query key needs a span");
+    StorageQueryOperation op{nextId(), std::move(query.keys), std::move(query.prefix_query)};
+    const auto id = op.op_id;
+    operations_.emplace(id, Ticket{decltype(op)::kKind, op.keys, std::move(query.key_tokens), {}, {}});
+    commands_.push_back(std::move(op));
+    return StorageLease{*this, id};
+}
+
 bool StorageTransferManager::Completed(std::uint64_t id) const {
     const auto it = operations_.find(id);
     return it == operations_.end() || it->second.Completed();
@@ -237,7 +256,34 @@ std::vector<CacheKey> StorageTransferManager::RecordQueryHits(std::uint64_t id) 
 
 StorageLease StorageTransferManager::StartRead(const PromptPrefix& prompt, std::span<const CacheKey> hits) {
     if (!CanStart() || hits.empty()) return {};
-    auto reservation = coordinator_.Storage().ReserveStoragePrefix(prompt, hits, availableHostCredits());
+    return startReservedRead(prompt, coordinator_.Storage().ReserveStoragePrefix(prompt, hits, availableHostCredits()));
+}
+
+StorageTransferManager::ReadAttempt StorageTransferManager::ReadAfterQuery(StorageLease& query,
+                                                                           const PromptPrefix& prompt,
+                                                                           std::span<const CacheKey> hits) {
+    if (!query.IssuedBy(*this) || !IsQuery(query.OperationId()) || !Completed(query.OperationId()))
+        throw std::invalid_argument("read transition requires a completed query lease");
+    const auto& ticket = operations_.at(query.OperationId());
+    if (pressure_gate_closed_ || NumBlockingQuarantined() != 0 || ticket.retained_after_clear || hits.empty())
+        return {};
+    _assert(operations_.size() <= static_cast<std::size_t>(config_.max_operations), "storage operation limit exceeded");
+    const bool releasable = std::ranges::any_of(operations_, [](const auto& entry) {
+        const auto& other = entry.second;
+        return !other.blocks.empty() && !other.quarantined && !other.retained_after_clear;
+    });
+    bool retry = false;
+    auto reservation = releasable ? coordinator_.Storage().ReserveStoragePrefixWithRetry(
+                                        prompt, hits, availableHostCredits(), config_.max_host_blocks, retry)
+                                  : coordinator_.Storage().ReserveStoragePrefix(prompt, hits, availableHostCredits());
+    if (reservation.keys.empty()) return {.lease = {}, .retry = retry};
+    // The QUERY has retired; its slot can be reused before submitting the GET.
+    // Waiting retains metadata only, not new Host or Device references.
+    query.reset();
+    return {.lease = startReservedRead(prompt, std::move(reservation)), .retry = false};
+}
+
+StorageLease StorageTransferManager::startReservedRead(const PromptPrefix& prompt, StorageReservation reservation) {
     if (reservation.keys.empty()) return {};
     StorageGetOperation op{nextId(), reservation.keys, {}};
     for (std::size_t i = 0; i < reservation.blocks.size(); ++i) {

@@ -435,6 +435,92 @@ StoragePrefixPlan StorageQueries::ResumablePrefixObjects(const PromptPrefix& pro
     return out;
 }
 
+StorageQuery StorageQueries::QueryInventory(const PromptPrefix& prompt) const {
+    ProfileSpan span{"StorageQueries::QueryInventory"};
+    const auto grain = store_.PrefixGranularity();
+    _assert(
+        prompt.max_tokens >= 0 && static_cast<std::size_t>(prompt.max_tokens / grain) <= prompt.prefix_hashes.size(),
+        "storage query bound exceeds the supplied prefix hashes");
+    StorageQuery out;
+    out.max_tokens = prompt.max_tokens;
+    if (prompt.max_tokens == 0) return out;
+    const auto local = prober_.ProbePromptPrefix(prompt);
+    const auto floor =
+        std::max({local.device.num_common_tokens, local.host.num_common_tokens, prompt.storage_floor_tokens});
+    std::vector<ContentHash> hashes;
+    std::unordered_map<ContentHash, std::int32_t> boundaries;
+    const auto pages = static_cast<std::size_t>(prompt.max_tokens / grain);
+    hashes.reserve(pages);
+    boundaries.reserve(pages + 1);
+    for (std::size_t i = 0; i < pages; ++i) {
+        hashes.emplace_back(prompt.prefix_hashes[i]);
+        boundaries.emplace(hashes.back(), static_cast<std::int32_t>((static_cast<std::int64_t>(i) + 1) * grain));
+    }
+    auto aligned = prompt;
+    aligned.max_tokens = prompt.max_tokens / grain * grain;
+    aligned.tail.reset();
+    auto inventory = PrefixQueryObjects(aligned, hashes, floor);
+    std::unordered_map<CacheKey, std::uint32_t, CacheKeyHash> indices;
+    indices.reserve(prompt.held_host_keys.size() + inventory.objects.size());
+    for (const auto& key : prompt.held_host_keys) indices.emplace(key, UINT32_MAX);
+    const auto add = [&](const StoragePrefixObject& object) {
+        const auto& key = object.key;
+        if (host_.ContainsHostCachedBlock(key)) return;
+        _assert(out.keys.size() < UINT32_MAX, "query inventory index exceeds uint32");
+        if (!indices.try_emplace(key, static_cast<std::uint32_t>(out.keys.size())).second) return;
+        const bool state = store_.GroupIsState(key.group_id);
+        const auto block_grain = state ? grain : store_.Geometry()[key.group_id].BlockGranularity();
+        const auto end = state ? boundaries.at(key.content_hash)
+                               : static_cast<std::int32_t>(std::min<std::int64_t>(
+                                     prompt.max_tokens, (std::int64_t{object.slot} + 1) * block_grain));
+        out.keys.push_back(key);
+        out.key_tokens.push_back(state ? std::min(grain, end) : end - object.slot * block_grain);
+        out.key_boundaries.push_back(end);
+    };
+    for (const auto& object : inventory.objects) add(object);
+    // Keep the exact-tail contract for backends that publish such checkpoints.
+    // Only its additional objects are appended; aligned history is shared.
+    if (prompt.max_tokens != aligned.max_tokens && prompt.tail) {
+        boundaries.emplace(prompt.tail->hash, prompt.max_tokens);
+        const auto tail = SharedPrefixObjects(prompt, std::numeric_limits<std::size_t>::max());
+        for (const auto& object : tail.objects) add(object);
+    }
+    StoragePrefixQuery prefix_query;
+    for (std::size_t i = 0; i < out.keys.size(); ++i) {
+        _assert(i <= UINT32_MAX, "query inventory index exceeds uint32");
+        const auto group = out.keys[i].group_id;
+        if (!store_.GroupIsState(group) && store_.Groups()[group].Matcher().IsPrefixClosed())
+            prefix_query.history.push_back(
+                {out.key_boundaries[i] - out.key_tokens[i], out.key_boundaries[i], static_cast<std::uint32_t>(i)});
+    }
+    // PrefixQueryObjects emits history in end order; exact-tail history is appended last.
+    const auto append_checkpoint = [&](std::int32_t tokens, auto&& objects) {
+        StorageCheckpointDependency point{tokens, {}};
+        for (const auto& object : objects) {
+            const auto group = object.key.group_id;
+            if (!store_.GroupIsState(group) && store_.Groups()[group].Matcher().IsPrefixClosed()) continue;
+            if (const auto it = indices.find(object.key); it != indices.end() && it->second != UINT32_MAX)
+                point.key_indices.push_back(it->second);
+        }
+        prefix_query.checkpoints.push_back(std::move(point));
+    };
+    if (prompt.tail && prompt.max_tokens > aligned.max_tokens) {
+        const auto exact = SharedPrefixObjects(prompt, std::numeric_limits<std::size_t>::max());
+        if (exact.max_tokens > floor) append_checkpoint(exact.max_tokens, exact.objects);
+    }
+    const auto points = CheckpointQueryIndices(aligned, hashes, floor, inventory.objects);
+    for (const auto& point : points) {
+        StorageCheckpointDependency checkpoint{point.max_tokens, {}};
+        for (const auto index : point.object_indices)
+            if (const auto it = indices.find(inventory.objects[index].key);
+                it != indices.end() && it->second != UINT32_MAX)
+                checkpoint.key_indices.push_back(it->second);
+        prefix_query.checkpoints.push_back(std::move(checkpoint));
+    }
+    out.prefix_query = std::move(prefix_query);
+    return out;
+}
+
 StorageQuery StorageQueries::MissingStorageKeys(const PromptPrefix& prompt, std::size_t max_keys) const {
     _assert(prompt.max_tokens >= 0 &&
                 static_cast<std::size_t>(prompt.max_tokens / store_.PrefixGranularity()) <= prompt.prefix_hashes.size(),
@@ -596,7 +682,6 @@ StorageQueryBatch StorageQueries::NextQueryBatch(const PromptPrefix& prompt, Sto
     };
     std::vector<History> history;
     std::vector<std::size_t> other;
-    std::vector<std::size_t> first_history(store_.Groups().size(), std::numeric_limits<std::size_t>::max());
     forEachStorageDependency(
         suffix.host, *keys, suffix.device.full_page_tokens, [&](const CacheKey& key, std::int32_t block) {
             if (host_.ContainsHostCachedBlock(key) || held.contains(key)) return;
@@ -604,8 +689,6 @@ StorageQueryBatch StorageQueries::NextQueryBatch(const PromptPrefix& prompt, Sto
             _assert(found != progress.by_key.end(), "An optimistic remote dependency belongs to the query inventory");
             const auto index = found->second;
             if (store_.Groups()[key.group_id].Matcher().IsPrefixClosed()) {
-                if (first_history[key.group_id] == std::numeric_limits<std::size_t>::max())
-                    first_history[key.group_id] = index;
                 if (progress.results[index] == StorageQueryProgress::Result::Unknown)
                     history.push_back(
                         {index, (std::int64_t{block} + 1) * store_.Geometry()[key.group_id].BlockGranularity()});
@@ -620,27 +703,14 @@ StorageQueryBatch StorageQueries::NextQueryBatch(const PromptPrefix& prompt, Sto
         out.query.key_tokens.push_back(progress.inventory.key_tokens[index]);
         out.query.key_boundaries.push_back(progress.inventory.key_boundaries[index]);
     };
-    // Small cold probe, including every group. Owner agreement is unchanged:
-    // a logical key is present only after all required ranks report success.
-    for (const auto group : store_.MatchOrder()) {
-        const auto index = first_history[group];
-        if (index != std::numeric_limits<std::size_t>::max() &&
-            progress.results[index] == StorageQueryProgress::Result::Unknown)
-            add(index);
-    }
-    if (!out.positions.empty()) return out;
-
-    // After the cold probe, use the caller's bounded batch budget. Extra
-    // scheduler turns can wait behind another DP rank's forward. Confirm the
-    // Full boundary before asking for endpoint State: a missing partial tail
-    // must not trigger speculative queries for older State checkpoints.
+    // Fill the caller's bounded batch with history and endpoint dependencies.
+    // Separate first-page and State probes add scheduler turns and network
+    // round trips even when the complete dependency set fits one operation.
     std::ranges::stable_sort(history, {}, &History::end_tokens);
     for (const auto& item : history) {
         if (out.positions.size() == max_keys) break;
         add(item.position);
     }
-    if (!out.positions.empty()) return out;
-
     for (const auto index : other) add(index);
     // After a State miss, batch lower checkpoints of the failed group. Other
     // groups are still mandatory in the native match, not inferred present.
@@ -667,24 +737,31 @@ StorageQueryBatch StorageQueries::NextQueryBatch(const PromptPrefix& prompt, Sto
 
 StorageReservation StorageQueries::ReserveStoragePrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
                                                         std::size_t max_blocks) {
-    return reserveStoragePrefix(prompt, hits, max_blocks, max_blocks, nullptr, nullptr);
+    return reserveStoragePrefix(prompt, hits, max_blocks, max_blocks, nullptr, nullptr, nullptr);
+}
+
+StorageReservation StorageQueries::ReserveStoragePrefixWithRetry(const PromptPrefix& prompt,
+                                                                 std::span<const CacheKey> hits, std::size_t available,
+                                                                 std::size_t limit, bool& retry) {
+    retry = false;
+    return reserveStoragePrefix(prompt, hits, available, limit, nullptr, &retry, nullptr);
 }
 
 StorageReservation StorageQueries::ReserveExactStoragePrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
                                                              std::size_t available, std::size_t limit, bool& retry) {
     retry = false;
-    return reserveStoragePrefix(prompt, hits, available, limit, &retry, nullptr);
+    return reserveStoragePrefix(prompt, hits, available, limit, &retry, nullptr, nullptr);
 }
 
 StorageReservation StorageQueries::ReserveDiskPrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
                                                      std::size_t max_blocks) {
     FatalCheck(store_.DiskPool() != nullptr, "Disk prefix reservation requires a Disk pool");
-    return reserveStoragePrefix(prompt, hits, max_blocks, max_blocks, nullptr, store_.DiskPool());
+    return reserveStoragePrefix(prompt, hits, max_blocks, max_blocks, nullptr, nullptr, store_.DiskPool());
 }
 
 StorageReservation StorageQueries::reserveStoragePrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
                                                         std::size_t max_blocks, std::size_t limit, bool* exact_retry,
-                                                        const BlockPool* source_pool) {
+                                                        bool* credit_retry, const BlockPool* source_pool) {
     const std::unordered_set<CacheKey, CacheKeyHash> held(prompt.held_host_keys.begin(), prompt.held_host_keys.end());
     std::unordered_set<CacheKey, CacheKeyHash> remote(hits.begin(), hits.end());
     remote.insert(prompt.held_host_keys.begin(), prompt.held_host_keys.end());
@@ -754,6 +831,12 @@ StorageReservation StorageQueries::reserveStoragePrefix(const PromptPrefix& prom
         }
         if (result.keys.empty()) return {};
         const auto needed = result.keys.size() + warm_blocks.size();
+        // These credits are already held by healthy storage work. Keeping a
+        // confirmed checkpoint avoids turning a temporary shortage into compute.
+        if (credit_retry && needed > max_blocks && needed <= limit) {
+            *credit_retry = true;
+            return {};
+        }
         if (exact_retry && needed > limit) return {};
         if (needed <= max_blocks) {
             auto allocation = host_.AcquireHostLanding(groups, buckets);

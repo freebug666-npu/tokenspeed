@@ -324,6 +324,10 @@ impl DataPlane for HookedDevice {
         res.output_logprobs = Some(vec![-1.0; res.output_tokens.len()]);
         Ok(Some(res))
     }
+    fn forward_ready(&mut self, _pending: &Self::Pending) -> Result<bool, DataPlaneError> {
+        Ok(true)
+    }
+
     fn complete(&mut self, p: ForwardResult) -> Result<ForwardResult, DataPlaneError> {
         Ok(p)
     }

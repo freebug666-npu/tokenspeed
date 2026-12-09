@@ -47,6 +47,8 @@ public:
     // Current work that can still advance through completion, request state
     // or deadlines. Retained and terminal-unknown tickets only hold resources.
     bool HasProgressPending() const;
+    // Attached request QUERY/GET work; excludes completed and unsafe I/O.
+    bool HasRequestReadsInFlight() const;
     std::size_t NumRetainedOperations() const;
     std::size_t NumRetainedHostBlocks() const;
     // Called by the planning round, not by read-only stats/preflight queries.
@@ -84,6 +86,7 @@ public:
     std::uint64_t PublicationEpoch() const { return publication_epoch_; }
     // Returns an empty lease when nothing was started.
     StorageLease StartQuery(std::vector<CacheKey> keys, std::vector<std::int32_t> key_tokens);
+    StorageLease StartPrefixQuery(StorageQuery query);
     bool Completed(std::uint64_t id) const;
     bool IsQuery(std::uint64_t id) const;
     // Return successful query hits and record their token counts. Repeated calls
@@ -92,6 +95,13 @@ public:
     std::uint64_t QueryHitTokens() const { return query_hit_tokens_; }
     // Returns an empty lease when nothing was started.
     StorageLease StartRead(const PromptPrefix& prompt, std::span<const CacheKey> hits);
+    struct ReadAttempt {
+        StorageLease lease;
+        bool retry;
+    };
+    // Keep the completed query on a temporary credit shortage. On success its
+    // operation slot becomes the GET's, without exceeding max_operations.
+    ReadAttempt ReadAfterQuery(StorageLease& query, const PromptPrefix& prompt, std::span<const CacheKey> hits);
     std::vector<CacheKey> ReadHits(std::uint64_t id) const;
     void PublishRead(std::uint64_t id);
     void Complete(const cache::StorageDone& event);
@@ -131,6 +141,7 @@ private:
     void rememberPublished(const CacheKey& key);
     void clearMetadata();
     std::size_t availableHostCredits() const;
+    StorageLease startReservedRead(const PromptPrefix& prompt, StorageReservation reservation);
     CacheCoordinator& coordinator_;
     const StorageConfig config_;
     std::map<std::uint64_t, Ticket> operations_;

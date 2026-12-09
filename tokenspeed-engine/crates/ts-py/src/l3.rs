@@ -63,10 +63,47 @@ fn operation(op: &Bound<'_, PyAny>) -> PyResult<Operation> {
             .collect())
     };
     Ok(match kind.as_str() {
-        "Query" => Operation::Query {
-            op_id,
-            keys: keys()?,
-        },
+        "Query" => {
+            let query = op.getattr("prefix_query")?;
+            if query.is_none() {
+                Operation::Query {
+                    op_id,
+                    keys: keys()?,
+                }
+            } else {
+                let history = query
+                    .getattr("history")?
+                    .try_iter()?
+                    .map(|item| {
+                        let item = item?;
+                        Ok(ts_l3::prefix::HistoryDependency {
+                            before_tokens: item.getattr("before_tokens")?.extract()?,
+                            end_tokens: item.getattr("end_tokens")?.extract()?,
+                            key_index: item.getattr("key_index")?.extract()?,
+                        })
+                    })
+                    .collect::<PyResult<Vec<_>>>()?;
+                let checkpoints = query
+                    .getattr("checkpoints")?
+                    .try_iter()?
+                    .map(|item| {
+                        let item = item?;
+                        Ok(ts_l3::prefix::CheckpointDependency {
+                            tokens: item.getattr("tokens")?.extract()?,
+                            key_indices: item.getattr("key_indices")?.extract()?,
+                        })
+                    })
+                    .collect::<PyResult<Vec<_>>>()?;
+                Operation::QueryPrefix {
+                    op_id,
+                    keys: keys()?,
+                    query: ts_l3::prefix::PrefixQuery {
+                        history,
+                        checkpoints,
+                    },
+                }
+            }
+        }
         "Get" => Operation::Get {
             op_id,
             keys: keys()?,

@@ -38,6 +38,7 @@ pub mod hf3fs_usrbio;
 pub mod keys;
 pub mod layout;
 pub mod mooncake;
+pub mod prefix;
 pub mod settings;
 pub mod store;
 

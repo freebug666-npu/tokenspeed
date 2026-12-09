@@ -1288,5 +1288,59 @@ TEST(HostPacking, SnapshotAdmissionCountsTheSnapshotPoolsChildren) {
     }
 }
 
+TEST(CacheEvictionPlan, FixedDemandMinimizationPreservesVictimsAcrossMixedGroupsAndLaterDemands) {
+    struct Member {
+        std::uint32_t group_id;
+        CacheBlockLocation location;
+        bool operator==(const Member&) const = default;
+    };
+    struct VictimSet {
+        std::vector<Member> members;
+        bool operator==(const VictimSet&) const = default;
+    };
+    MixedPackingPool setup;
+    for (std::uint32_t seed = 0; seed < 12; ++seed) {
+        for (std::size_t width : {1u, 2u, 3u, 7u}) {
+            SCOPED_TRACE(testing::Message() << "seed " << seed << ", victim width " << width);
+            std::vector<std::size_t> order(setup.held.size());
+            std::iota(order.begin(), order.end(), 0);
+            std::mt19937 random(seed);
+            std::ranges::shuffle(order, random);
+            CacheEvictionPlan plan{setup.pool, setup.groups};
+            ShadowOccupancy reference{setup.pool, setup.groups};
+            std::vector<VictimSet> victims;
+            for (std::size_t i = 0; i < order.size(); ++i) {
+                if (i % width == 0) victims.push_back({});
+                const auto& [group, block] = setup.held[order[i]];
+                const auto location = block->Location();
+                plan.Remove(group, location);
+                reference.Remove(group, location);
+                victims.back().members.push_back({group, location});
+            }
+            auto expected = victims;
+            // The demand is fixed within one call, but changes between calls.
+            for (const auto& demand : MixedDemands()) {
+                for (auto it = expected.rbegin(); it != expected.rend(); ++it) {
+                    for (const auto& member : it->members) reference.Restore(member.group_id, member.location);
+                    if (!reference.Fits(demand)) {
+                        for (const auto& member : it->members) reference.Remove(member.group_id, member.location);
+                    } else {
+                        it->members.clear();
+                    }
+                }
+                std::erase_if(expected, [](const auto& set) { return set.members.empty(); });
+                victims = plan.Minimize(std::move(victims), demand);
+                EXPECT_EQ(victims, expected);
+                EXPECT_EQ(plan.Fits(demand), reference.Fits(demand));
+            }
+            for (const auto& set : victims) {
+                for (const auto& member : set.members) plan.Restore(member.group_id, member.location);
+            }
+            EXPECT_EQ(setup.pool.NumOccupiedSlots(), 14);
+            EXPECT_TRUE(plan.Fits(MixedDemands()[kFitsAsThePoolIs]));
+        }
+    }
+}
+
 }  // namespace
 }  // namespace tokenspeed::test

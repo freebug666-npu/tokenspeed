@@ -1022,6 +1022,13 @@ class HostDataPlane:
             ),
         )
 
+    def forward_ready(self, dispatched: _Dispatched) -> bool:
+        """Read the existing output fence; completion remains the only sync."""
+        event = dispatched.results.copy_event
+        if event is None:
+            raise RuntimeError("copy_event is required before querying results.")
+        return event.query()
+
     def complete(self, dispatched: _Dispatched) -> tuple:
         """Wait for a forward's host copies to land (the control thread: the
         event wait releases the interpreter lock), and return its sampled

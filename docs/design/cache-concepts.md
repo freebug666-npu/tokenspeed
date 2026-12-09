@@ -4150,3 +4150,14 @@ row counts and payload bytes. Unsupported timing devices report no duration.
 These observations do not alter admission or retention. Full planning-attempt,
 cleaning and dependency-mutation profile spans include failed attempts; the
 committed-plan time counter alone is not total cache or scheduler CPU time.
+
+## Fixed-demand capacity accounting
+
+A selection or victim-minimization call keeps its demand fixed. Its working
+capacity sum stores each group's required parents, and refreshes only groups
+whose shadow occupancy changed. Remove and Restore advance that group's local
+generation; changes to empty-parent capacity are still read for every fit.
+The working sum ends with the call, so later demands always start from current
+shadow occupancy. Candidate ordering, whole-victim restoration, exact bucket
+and paired-block geometry, final victim minimization, and real-pool mutation
+remain unchanged. An empty pending Host-store queue needs no in-flight-key scan.

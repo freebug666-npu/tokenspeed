@@ -30,6 +30,7 @@ independent segment owner.
 from __future__ import annotations
 
 import hashlib
+import os
 import uuid
 from contextlib import ExitStack
 from test.l3_test_utils import (
@@ -160,7 +161,7 @@ def mooncake_tail_client():
             owner.close(10.0)
 
 
-@pytest.mark.parametrize("backend_kind", ["memory", "mooncake"])
+@pytest.mark.parametrize("backend_kind", ["memory", "mooncake", "hf3fs"])
 @pytest.mark.parametrize("kinds", [("full",), ("state",), ("full", "swa", "state")])
 @pytest.mark.parametrize("suffix_tokens", [1, 4])
 def test_cold_tail_restores_actual_put_bytes(
@@ -171,6 +172,38 @@ def test_cold_tail_restores_actual_put_bytes(
         if backend_kind == "mooncake"
         else None
     )
+    hf3fs = None
+    if backend_kind == "hf3fs":
+        from tokenspeed.runtime.cache.l3.config import Hf3fsStoreSettings
+
+        if not all(
+            os.environ.get(name)
+            for name in (
+                "TS_HF3FS_TEST_DIRECTORY",
+                "TS_HF3FS_TEST_LIBRARY",
+                "TS_HF3FS_TEST_METADATA_URL",
+            )
+        ):
+            pytest.skip(
+                "needs an isolated 3FS directory, index Master and USRBIO library"
+            )
+        hf3fs = Hf3fsStoreSettings.resolve(
+            {
+                "hf3fs": {
+                    "directory": os.environ["TS_HF3FS_TEST_DIRECTORY"],
+                    "library": os.environ["TS_HF3FS_TEST_LIBRARY"],
+                    "metadata_server_url": os.environ["TS_HF3FS_TEST_METADATA_URL"],
+                    "buffer_bytes": 8 << 20,
+                    "segment_bytes": 64 << 20,
+                },
+            },
+            group_kinds=tuple(
+                {"full": "full_history", "swa": "sliding_window", "state": "state"}[
+                    kind
+                ]
+                for kind in kinds
+            ),
+        )
     namespace = f"tail-roundtrip-{uuid.uuid4().hex}"
 
     def executor(host):
@@ -182,6 +215,7 @@ def test_cold_tail_restores_actual_put_bytes(
             tp_rank=0,
             deployment_id=namespace,
             mooncake=mooncake,
+            hf3fs=hf3fs,
         )
 
     expected = {}

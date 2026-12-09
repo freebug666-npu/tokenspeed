@@ -156,6 +156,19 @@ fn native_master_roundtrip() {
         );
     } else {
         assert_eq!(store.batch_exists(&keys).unwrap(), vec![true; 4]);
+        // An intervening duplicate write must preserve the original payload
+        // and the query's pending read locations.
+        let duplicate = store
+            .batch_put_from(
+                &keys,
+                HostBuffer {
+                    base: expected.as_ptr() as usize,
+                    len: expected.len(),
+                },
+                &ranges,
+            )
+            .unwrap();
+        assert!(duplicate.retired && duplicate.success == vec![true; 4]);
         let mut restored = vec![0u8; expected.len()];
         let result = store
             .batch_get_into(

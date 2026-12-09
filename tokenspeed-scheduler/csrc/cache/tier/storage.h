@@ -21,6 +21,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 #include <variant>
@@ -63,10 +64,27 @@ struct StorageConfig {
     void Validate() const;
 };
 
+struct StorageHistoryDependency {
+    std::int32_t before_tokens, end_tokens;
+    std::uint32_t key_index;
+    bool operator==(const StorageHistoryDependency&) const = default;
+};
+struct StorageCheckpointDependency {
+    std::int32_t tokens;
+    std::vector<std::uint32_t> key_indices;
+    bool operator==(const StorageCheckpointDependency&) const = default;
+};
+struct StoragePrefixQuery {
+    std::vector<StorageHistoryDependency> history;
+    std::vector<StorageCheckpointDependency> checkpoints;
+    bool operator==(const StoragePrefixQuery&) const = default;
+};
+
 struct StorageQueryOperation {
     static constexpr StorageKind kKind = StorageKind::kQuery;
     std::uint64_t op_id;
     std::vector<CacheKey> keys;
+    std::optional<StoragePrefixQuery> prefix_query;
 
     bool operator==(const StorageQueryOperation&) const = default;
 };

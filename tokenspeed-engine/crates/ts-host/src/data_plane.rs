@@ -97,7 +97,7 @@ enum Op {
     Execute(Box<Execution>),
     AttachGrammars(Vec<(String, u64, Vec<i32>)>),
     /// A committed forward, for the profiler's step count.
-    Committed(Py<PyAny>),
+    Committed(Arc<Py<PyAny>>),
     /// Answers once everything queued before it ran.
     Barrier {
         reply: mpsc::SyncSender<Result<(), String>>,
@@ -223,7 +223,7 @@ struct State {
     /// The first failure on either thread; every later call reports it.
     failure: Option<String>,
     /// Launched forwards, until their commit takes them.
-    launched: HashMap<ForwardId, Py<PyAny>>,
+    launched: HashMap<ForwardId, Arc<Py<PyAny>>>,
 }
 
 impl Shared {
@@ -270,12 +270,20 @@ impl Shared {
     }
 
     fn launch(&self, forward: ForwardId, launched: Py<PyAny>) {
-        self.state().launched.insert(forward, launched);
+        self.state().launched.insert(forward, Arc::new(launched));
         self.changed.notify_all();
     }
 
     /// The launched forward `forward`, once the forward thread launched it.
-    fn take_launched(&self, forward: ForwardId) -> Result<Py<PyAny>, String> {
+    fn peek_launched(&self, forward: ForwardId) -> Result<Option<Arc<Py<PyAny>>>, String> {
+        let state = self.state();
+        if let Some(failure) = &state.failure {
+            return Err(failure.clone());
+        }
+        Ok(state.launched.get(&forward).cloned())
+    }
+
+    fn take_launched(&self, forward: ForwardId) -> Result<Arc<Py<PyAny>>, String> {
         let mut state = self.state();
         loop {
             if let Some(failure) = &state.failure {
@@ -500,10 +508,27 @@ impl DataPlane for PythonDataPlane {
         Ok(forward)
     }
 
+    fn forward_ready(&mut self, forward: &ForwardId) -> Result<bool, DataPlaneError> {
+        let Some(launched) = self
+            .shared
+            .peek_launched(*forward)
+            .map_err(DataPlaneError)?
+        else {
+            return Ok(false);
+        };
+        // The shared lock is gone before taking the GIL, matching the forward
+        // thread's opposite ownership order.
+        self.query(|plane| {
+            plane
+                .call_method1("forward_ready", (launched.as_ref(),))?
+                .extract()
+        })
+    }
+
     fn complete(&mut self, forward: ForwardId) -> Result<ForwardResult, DataPlaneError> {
         let _span = profile::span("DataPlane::complete");
         let launched = self.shared.take_launched(forward).map_err(DataPlaneError)?;
-        let result = self.query(|plane| complete(plane, &launched))?;
+        let result = self.query(|plane| complete(plane, launched.as_ref()))?;
         // The profiler counts committed forwards, on the thread it traces.
         self.queue(Op::Committed(launched))?;
         Ok(result)
@@ -942,7 +967,7 @@ fn run(
         }
         Op::Committed(launched) => {
             plane
-                .call_method1("note_committed", (launched,))
+                .call_method1("note_committed", (launched.as_ref(),))
                 .map_err(python)?;
         }
         Op::Barrier { reply } => {

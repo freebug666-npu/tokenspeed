@@ -1234,7 +1234,9 @@ TEST_F(AsyncStorageTransactionTest, PartialGetPublishesOnlyCompleteObjects) {
 TEST_F(AsyncStorageTransactionTest, UnknownRetirementKeepsTargetsQuarantined) {
     StorageLease read = storage.StartRead(StoragePrompt(hashes, 2), coordinator.Store().ExpandPrefixKeys(hashes));
     storage.TakeCommands();
+    EXPECT_TRUE(storage.HasRequestReadsInFlight());
     storage.Complete(cache::StorageDone{read.OperationId(), {0, 0, 0}, false, {0, 0, 0}});
+    EXPECT_FALSE(storage.HasRequestReadsInFlight());
     read.reset();
     EXPECT_EQ(storage.NumHeldBlocks(), 3u);
     EXPECT_EQ(storage.NumQuarantined(), 1u);
@@ -1263,6 +1265,7 @@ TEST_F(AsyncStorageTransactionTest, MovingALeaseHandsTheOperationOn) {
     StorageLease query = storage.StartQuery(std::vector<CacheKey>{key("h0")}, {2});
     ASSERT_TRUE(query);
     const std::uint64_t query_id = query.OperationId();
+    EXPECT_TRUE(storage.HasRequestReadsInFlight());
     StorageLease held = std::move(query);
     EXPECT_FALSE(query);
     EXPECT_EQ(held.OperationId(), query_id);
@@ -1289,6 +1292,7 @@ TEST_F(AsyncStorageTransactionTest, MovingALeaseHandsTheOperationOn) {
     const auto cancel = storage.TakeCommands();
     ASSERT_EQ(cancel.size(), 1u);
     EXPECT_EQ(std::get<StorageCancelOperation>(cancel[0]).op_id, read_id);
+    EXPECT_FALSE(storage.HasRequestReadsInFlight());
     EXPECT_EQ(storage.NumHeldBlocks(), 3u);
     storage.Complete(cache::StorageDone{read_id, {1, 1, 1}, true, {0, 0, 0}});
     EXPECT_EQ(storage.NumHeldBlocks(), 0u);
@@ -1342,7 +1346,9 @@ TEST_F(AsyncStorageTransactionTest, SlowBackupsLeaveHostCreditsForAnUnrelatedRea
     ASSERT_EQ(gets.size(), 1u);
     EXPECT_EQ(std::get<StorageGetOperation>(gets[0]).keys.size(), 2u);
     EXPECT_EQ(transfers.NumHeldBlocks(), 4u);
+    EXPECT_TRUE(transfers.HasRequestReadsInFlight());
     transfers.Complete(cache::StorageDone{read.OperationId(), {1, 1}, true, {0, 0}});
+    EXPECT_FALSE(transfers.HasRequestReadsInFlight()) << "a completed GET and pending PUT need no read progress";
     read.reset();
     EXPECT_EQ(coordinator.Prober().ProbePrefix(hashes).host.num_common_tokens, 4);
     EXPECT_EQ(transfers.NumHeldBlocks(), std::get<StoragePutOperation>(puts[0]).keys.size());

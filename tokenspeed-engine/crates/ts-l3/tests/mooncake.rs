@@ -186,6 +186,7 @@ fn setup(master: &Master, global_segment_size: u64) -> StoreSetup {
 const CONFIG: ExecutorConfig = ExecutorConfig {
     max_operations: 32,
     max_keys_per_operation: 256,
+    max_get_keys: 256,
     query_workers: 2,
     read_workers: 2,
     write_workers: 1,
@@ -271,6 +272,7 @@ impl Client {
     fn run(&self, operation: Operation) -> StorageCompletion {
         let op_id = match &operation {
             Operation::Query { op_id, .. }
+            | Operation::QueryPrefix { op_id, .. }
             | Operation::Get { op_id, .. }
             | Operation::Put { op_id, .. }
             | Operation::Cancel { op_id } => *op_id,

@@ -105,8 +105,9 @@ fn micros(seconds: f64) -> i64 {
 }
 
 impl Settings {
-    /// The Store and peer register the same Host allocation. Native transports
-    /// may share exact registrations but reject partially overlapping ones.
+    /// A Mooncake Store and peer must register the shared Host allocation with
+    /// identical boundaries. 3FS registers its own I/O staging, so it preserves
+    /// the platform planner's Peer registrations.
     pub fn use_storage_registrations(&mut self, l3: &ts_l3::Settings) -> Result<(), String> {
         self.l3 = Some(l3.clone());
         if matches!(l3.store, ts_l3::StoreSettings::Memory) {
@@ -118,6 +119,9 @@ impl Settings {
             .is_none_or(|host| host.address != l3.host.base as u64)
         {
             return Err("L3 and peer must share the same Host allocation".into());
+        }
+        if matches!(l3.store, ts_l3::StoreSettings::Hf3fs { .. }) {
+            return Ok(());
         }
         let regions = l3.host_registrations().map_err(|e| e.to_string())?;
         self.regions = replace_host_regions(&self.regions, l3.host, &regions)?;
@@ -258,8 +262,159 @@ fn replace_host_regions(
 
 #[cfg(test)]
 mod registration_tests {
-    use super::replace_host_regions;
-    use ts_l3::{HostBuffer, Range};
+    use super::*;
+    use ts_l3::{ExecutorConfig, HostBuffer, Namespace, Range, StoreSettings};
+
+    fn l3_settings() -> ts_l3::Settings {
+        ts_l3::Settings {
+            config: ExecutorConfig {
+                max_operations: 8,
+                max_keys_per_operation: 2048,
+                max_get_keys: 8192,
+                query_workers: 2,
+                read_workers: 2,
+                write_workers: 1,
+                failure_threshold: 2,
+                recovery_interval: Duration::from_secs(30),
+                clear_cache_drain_timeout: Duration::from_secs(2),
+            },
+            namespace: Namespace {
+                deployment_id: "registration-test".into(),
+                has_draft: false,
+            },
+            weight_version: "v1".into(),
+            host: HostBuffer {
+                base: 4096,
+                len: 48_000_000_000,
+            },
+            layout: ts_l3::layout::HostLayout {
+                groups: vec![],
+                lcm_block_bytes: 4096,
+                num_lcm_blocks: 48_000_000_000 / 4096,
+                owner_rank: 0,
+                tp_rank: 0,
+            },
+            store: StoreSettings::Hf3fs {
+                directory: "/3fs/registration-test".into(),
+                config: ts_l3::hf3fs_usrbio::UsrBioConfig {
+                    library: "/opt/libhf3fs_api_shared.so".into(),
+                    entries: 16,
+                    buffer_bytes: 64 << 20,
+                    timeout_ms: 10000,
+                    segment_bytes: 1 << 30,
+                    read_rings: 2,
+                    metadata_server_url: Some("http://127.0.0.1:29572".into()),
+                    metadata_timeout_ms: 5000,
+                    metadata_cluster_id: "hf3fs-test".into(),
+                    metadata_discovery_library: None,
+                    group_kinds: vec!["full_history".into()],
+                    seal_idle_ms: 30000,
+                    fd_idle_ms: 10000,
+                },
+            },
+        }
+    }
+
+    fn peer_settings(host: HostBuffer) -> Settings {
+        let mut regions = vec![(1usize << 50, 4096)];
+        let stride = 2usize << 30;
+        regions.extend(
+            (0..host.len)
+                .step_by(stride)
+                .map(|offset| (host.base + offset, stride.min(host.len - offset))),
+        );
+        Settings {
+            l3: None,
+            storage: None,
+            peer: PeerSettings {
+                name: "127.0.0.1:29572".into(),
+                incarnation: 1,
+                deployment_id: "registration-test".into(),
+                weight_version: "v1".into(),
+                timeouts: Timeouts {
+                    answer_us: 1000000,
+                    quarantine_us: 1000000,
+                    push_us: 1000000,
+                },
+                record_lifetime: Duration::from_secs(1),
+            },
+            node_leaders: vec![],
+            bind_host: "127.0.0.1".into(),
+            port: 0,
+            push_host: "127.0.0.1".into(),
+            library: "/opt/libtokenspeed_transfer_engine.so".into(),
+            local_ip: "127.0.0.1".into(),
+            protocol: "ascend_direct".into(),
+            ib_device: String::new(),
+            regions,
+            device: vec![],
+            host: Some(HostPool {
+                address: host.base as u64,
+                groups: vec![],
+            }),
+            contract: vec![],
+            host_bounds: vec![],
+            semantic_id: vec![],
+            source_role: "prefill".into(),
+        }
+    }
+
+    #[test]
+    fn hf3fs_preserves_platform_registrations_for_a_48gb_host_pool() {
+        let l3 = l3_settings();
+        let mut peer = peer_settings(l3.host);
+        let original = peer.regions.clone();
+        peer.use_storage_registrations(&l3).unwrap();
+        assert_eq!(peer.regions, original);
+        assert_eq!(peer.l3, Some(l3));
+        assert_eq!(
+            peer.regions[1..]
+                .iter()
+                .map(|(_, size)| size)
+                .sum::<usize>(),
+            48_000_000_000
+        );
+    }
+
+    #[test]
+    fn hf3fs_still_refuses_a_different_peer_host_allocation() {
+        let l3 = l3_settings();
+        let mut peer = peer_settings(l3.host);
+        peer.host.as_mut().unwrap().address += 4096;
+        let original = peer.regions.clone();
+        assert!(peer.use_storage_registrations(&l3).is_err());
+        assert_eq!(peer.regions, original);
+    }
+
+    #[test]
+    fn mooncake_still_coordinates_its_registration_boundaries_with_peer() {
+        let mut l3 = l3_settings();
+        let mut peer = peer_settings(l3.host);
+        let device_region = peer.regions[0];
+        l3.store = StoreSettings::Mooncake {
+            library: "/opt/libmooncake_store.so".into(),
+            registration_max_bytes: Some(4usize << 30),
+            setup: ts_mooncake::store::StoreSetup {
+                local_hostname: "127.0.0.1".into(),
+                metadata_server: "P2PHANDSHAKE".into(),
+                global_segment_size: 0,
+                local_buffer_size: 0,
+                protocol: "ascend_direct".into(),
+                device_name: String::new(),
+                master_server_address: "127.0.0.1:29572".into(),
+                tenant_id: "default".into(),
+            },
+        };
+        let expected: Vec<_> = l3
+            .host_registrations()
+            .unwrap()
+            .into_iter()
+            .map(|region| (l3.host.address(region), region.size))
+            .collect();
+        peer.use_storage_registrations(&l3).unwrap();
+        assert_eq!(peer.regions[0], device_region);
+        assert_eq!(peer.regions[1..], expected);
+    }
 
     #[test]
     fn store_and_peer_share_exact_regions_without_changing_device_registration() {

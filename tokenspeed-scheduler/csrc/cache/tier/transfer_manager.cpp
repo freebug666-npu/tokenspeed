@@ -48,6 +48,7 @@ std::optional<WriteBackOperation> TierTransferManager::StartPendingStores(StoreS
     ProfileSpan profile_span{"TierTransferManager::StartPendingStores"};
     _assert(cause == HostStoreCause::kPublication || cause == HostStoreCause::kFinish,
             "only publication and finish drain the pending-store queue");
+    if (!coordinator_.Host().HasPendingStores()) return std::nullopt;
     WriteBackStats& stats = write_back_stats_[static_cast<std::size_t>(cause)];
     // Keys already travelling: every ticket of every in-flight write-back
     // whose ACK publishes it -- an eviction write-back's key may never be

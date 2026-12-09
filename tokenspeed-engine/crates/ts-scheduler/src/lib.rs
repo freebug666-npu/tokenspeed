@@ -276,6 +276,18 @@ mod ffi {
         page_offset: i32,
     }
 
+    #[derive(Debug, Clone, PartialEq)]
+    struct StorageHistoryView {
+        before_tokens: i32,
+        end_tokens: i32,
+        key_index: u32,
+    }
+    #[derive(Debug, Clone, PartialEq)]
+    struct StorageCheckpointView {
+        tokens: i32,
+        key_indices: Vec<u32>,
+    }
+
     /// A storage operation a plan starts on the cache owners' executors.
     #[derive(Debug, Clone, PartialEq)]
     struct StorageOpView {
@@ -288,6 +300,9 @@ mod ffi {
         /// A get's destination or a put's source Host block per key; none
         /// for a query or a cancel.
         host_blocks: Vec<i32>,
+        prefix_query: bool,
+        history: Vec<StorageHistoryView>,
+        checkpoints: Vec<StorageCheckpointView>,
     }
 
     /// One cache op a plan puts in flight; each is acknowledged on its own.
@@ -1240,6 +1255,7 @@ mod ffi {
         fn storage_pending(scheduler: &Scheduler) -> bool;
         fn storage_current_pending(scheduler: &Scheduler) -> bool;
         fn storage_progress_pending(scheduler: &Scheduler) -> bool;
+        fn storage_reads_can_progress(scheduler: &Scheduler) -> bool;
         fn storage_blocking_quarantined(scheduler: &Scheduler) -> usize;
         fn storage_non_storage_clearable(scheduler: &Scheduler) -> bool;
         fn can_prepare_storage_clear(scheduler: &Scheduler) -> bool;
@@ -1891,6 +1907,11 @@ impl Scheduler {
     /// Current-generation tickets remain, including unknown retirement.
     pub fn storage_current_pending(&self) -> bool {
         ffi::storage_current_pending(self.get())
+    }
+
+    /// Attached request reads that may progress under the current storage gate.
+    pub fn storage_reads_can_progress(&self) -> bool {
+        ffi::storage_reads_can_progress(self.get())
     }
 
     /// Current storage work can still advance through completion or deadlines.
